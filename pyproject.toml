@@ -1,0 +1,17 @@
+[project]
+name = "sub-auto-router"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { email = "shylockjoy@gmail.com" }
+]
+requires-python = ">=3.12"
+dependencies = []
+
+[project.scripts]
+sub-auto-router = "sub_auto_router:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"

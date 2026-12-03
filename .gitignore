@@ -1,0 +1,24 @@
+# Python / uv
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+dist/
+build/
+
+# macOS / OS
+.DS_Store
+
+# Secrets & local config
+.env
+.env.*
+!.env.example
+*.local
+
+# Runtime state, snapshots & logs
+state/
+cache/
+*.log
+*.png
