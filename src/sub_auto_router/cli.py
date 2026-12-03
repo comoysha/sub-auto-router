@@ -6,11 +6,13 @@ import shlex
 import sys
 from typing import Sequence
 
-from sub_auto_router.config import load_config, resolve_config_path, validate_config
+from sub_auto_router.config import load_config, load_env_settings, resolve_config_path, validate_config
 from sub_auto_router.models import ProviderStatus, RouteEvent, format_utc
+from sub_auto_router.notify import run_watch, send_test_notification
 from sub_auto_router.providers import PROVIDERS, probe_all
 from sub_auto_router.router import pick_candidate
 from sub_auto_router.runner import run_profile
+from sub_auto_router.server import run_server
 from sub_auto_router.state import StateStore
 
 
@@ -148,6 +150,38 @@ def _build_parser() -> argparse.ArgumentParser:
         nargs="*",
         help="Arguments forwarded to the target CLI (prefix flags with '--').",
     )
+
+    # serve
+    serve_parser = subparsers.add_parser(
+        "serve",
+        help="Start local HTTP server (Web dashboard, JSON API, and Tailscale /usage).",
+    )
+    serve_parser.add_argument("--host", default=None, help="Bind host (default from SUB_ROUTER_HOST or 127.0.0.1).")
+    serve_parser.add_argument("--port", type=int, default=None, help="Bind port (default from SUB_ROUTER_PORT or 8787).")
+    serve_parser.add_argument("--token", default=None, help="Optional access token (default from SUB_ROUTER_TOKEN).")
+
+    # watch
+    watch_parser = subparsers.add_parser(
+        "watch",
+        help="Run a one-shot quota check and evaluate alert rules.",
+    )
+    watch_parser.add_argument(
+        "--notify",
+        action="store_true",
+        help="Send Feishu notifications for triggered alerts.",
+    )
+    watch_parser.add_argument(
+        "--refresh",
+        action="store_true",
+        help="Bypass probe cache before evaluating alerts.",
+    )
+    _add_json_flag(watch_parser)
+
+    # notify
+    notify_parser = subparsers.add_parser("notify", help="Manage and test notifications.")
+    notify_sub = notify_parser.add_subparsers(dest="notify_cmd", required=True)
+    notify_test = notify_sub.add_parser("test", help="Send a test Feishu notification.")
+    _add_json_flag(notify_test)
 
     return parser
 
@@ -486,6 +520,56 @@ def _handle_run(args: argparse.Namespace) -> int:
     return result.returncode
 
 
+def _handle_serve(args: argparse.Namespace) -> int:
+    env = load_env_settings()
+    host = args.host or str(env.get("host") or "127.0.0.1")
+    port = args.port if args.port is not None else int(env.get("port") or 8787)
+    token = args.token if args.token is not None else str(env.get("token") or "")
+    run_server(
+        host,
+        port,
+        config_path=args.config,
+        state_dir=args.state_dir,
+        token=token,
+    )
+    return 0
+
+
+def _handle_watch(args: argparse.Namespace) -> int:
+    try:
+        config = load_config(args.config)
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    store = StateStore(state_dir=args.state_dir)
+    statuses = probe_all(config, state_store=store, refresh=bool(args.refresh))
+    alerts = run_watch(config, store, statuses, notify=bool(args.notify))
+    if args.as_json:
+        print(json.dumps(alerts, indent=2, ensure_ascii=False))
+        return 0
+    if not alerts:
+        print("OK: no alerts triggered.")
+        return 0
+    for alert in alerts:
+        print(f"[{alert.get('level', 'info')}] {alert.get('title', '')}: {alert.get('message', '')}")
+    return 0
+
+
+def _handle_notify(args: argparse.Namespace) -> int:
+    if args.notify_cmd == "test":
+        ok = send_test_notification()
+        if args.as_json:
+            print(json.dumps({"ok": ok}, indent=2))
+            return 0 if ok else 1
+        if ok:
+            print("Test Feishu notification sent successfully.")
+            return 0
+        print("Feishu notification not sent (check FEISHU_NOTIFY_WEBHOOK).", file=sys.stderr)
+        return 1
+    return 1
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     forwarded_args: list[str] = []
@@ -513,6 +597,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _handle_pick(args)
     if args.command == "run":
         return _handle_run(args)
+    if args.command == "serve":
+        return _handle_serve(args)
+    if args.command == "watch":
+        return _handle_watch(args)
+    if args.command == "notify":
+        return _handle_notify(args)
     return 1
 
 
