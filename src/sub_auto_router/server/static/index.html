@@ -1,0 +1,663 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Sub Auto Router</title>
+  <style>
+    :root {
+      --bg: #f6f7f9;
+      --surface: #ffffff;
+      --surface-alt: #f0f2f5;
+      --border: #e2e6ec;
+      --text: #18202c;
+      --muted: #5c6778;
+      --accent: #2563eb;
+      --accent-hover: #1d4ed8;
+      --ok: #16a34a;
+      --warn: #d97706;
+      --danger: #dc2626;
+      --radius: 12px;
+      --shadow: 0 1px 3px rgba(15, 23, 42, 0.06);
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0f131a;
+        --surface: #171c26;
+        --surface-alt: #1f2633;
+        --border: #2a3344;
+        --text: #e8edf5;
+        --muted: #9aa6ba;
+        --accent: #3b82f6;
+        --accent-hover: #60a5fa;
+        --ok: #22c55e;
+        --warn: #f59e0b;
+        --danger: #ef4444;
+        --shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    .container {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 20px 16px 48px;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 20px;
+    }
+    header h1 {
+      margin: 0;
+      font-size: 1.35rem;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+    .header-meta {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 0.85rem;
+      color: var(--muted);
+    }
+    section {
+      margin-bottom: 28px;
+    }
+    .section-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 12px;
+    }
+    .section-head h2 {
+      margin: 0;
+      font-size: 1.05rem;
+      font-weight: 600;
+    }
+    button, select {
+      font: inherit;
+      color: var(--text);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 6px 12px;
+      cursor: pointer;
+      transition: background 0.15s, border-color 0.15s;
+    }
+    button:hover { background: var(--surface-alt); }
+    button.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+    }
+    button.primary:hover { background: var(--accent-hover); }
+    button.danger {
+      color: var(--danger);
+      border-color: color-mix(in srgb, var(--danger) 40%, var(--border));
+    }
+    button.small { padding: 4px 8px; font-size: 0.8rem; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+      gap: 12px;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 14px;
+      box-shadow: var(--shadow);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .card-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .provider-name {
+      font-weight: 600;
+      font-size: 0.98rem;
+      text-transform: capitalize;
+    }
+    .badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 0.72rem;
+      font-weight: 600;
+      background: var(--surface-alt);
+      color: var(--muted);
+    }
+    .badge.ok { background: color-mix(in srgb, var(--ok) 15%, transparent); color: var(--ok); }
+    .badge.warn { background: color-mix(in srgb, var(--warn) 16%, transparent); color: var(--warn); }
+    .badge.danger { background: color-mix(in srgb, var(--danger) 15%, transparent); color: var(--danger); }
+
+    .window-row {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      font-size: 0.82rem;
+    }
+    .window-label {
+      display: flex;
+      justify-content: space-between;
+      color: var(--muted);
+    }
+    .bar-track {
+      height: 7px;
+      border-radius: 999px;
+      background: var(--surface-alt);
+      overflow: hidden;
+    }
+    .bar-fill {
+      height: 100%;
+      border-radius: 999px;
+      background: var(--ok);
+      transition: width 0.25s ease;
+    }
+    .bar-fill.warn { background: var(--warn); }
+    .bar-fill.danger { background: var(--danger); }
+
+    .card-actions {
+      display: flex;
+      gap: 8px;
+      margin-top: auto;
+      padding-top: 4px;
+    }
+    .muted { color: var(--muted); font-size: 0.83rem; }
+    .panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px;
+      box-shadow: var(--shadow);
+    }
+    .profile-toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+    .candidate-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      margin-bottom: 14px;
+    }
+    .candidate-row {
+      display: grid;
+      grid-template-columns: auto 1fr auto auto;
+      align-items: center;
+      gap: 10px;
+      padding: 10px 12px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--surface-alt);
+    }
+    .candidate-info { min-width: 0; }
+    .candidate-title { font-weight: 600; font-size: 0.9rem; }
+    .candidate-sub { font-size: 0.78rem; color: var(--muted); }
+    .order-btns { display: flex; gap: 4px; }
+
+    .pick-box {
+      padding: 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface-alt);
+      font-size: 0.88rem;
+    }
+    .skip-list {
+      margin: 8px 0 0;
+      padding-left: 18px;
+      font-size: 0.82rem;
+      color: var(--muted);
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.84rem;
+    }
+    th, td {
+      text-align: left;
+      padding: 8px 10px;
+      border-bottom: 1px solid var(--border);
+    }
+    th { color: var(--muted); font-weight: 600; }
+    .table-wrap { overflow-x: auto; }
+    .toast {
+      position: fixed;
+      right: 16px;
+      bottom: 16px;
+      padding: 10px 14px;
+      border-radius: 8px;
+      background: var(--text);
+      color: var(--bg);
+      font-size: 0.85rem;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.2s;
+    }
+    .toast.show { opacity: 1; }
+    @media (max-width: 640px) {
+      .candidate-row { grid-template-columns: 1fr auto; }
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div>
+        <h1>Sub Auto Router</h1>
+        <div class="muted">本地多订阅 CLI 路由与额度监控面板</div>
+      </div>
+      <div class="header-meta">
+        <span id="last-updated">未刷新</span>
+        <a href="/usage" target="_blank" style="color: var(--accent); text-decoration: none;">/usage</a>
+        <button id="btn-refresh" class="primary">刷新状态</button>
+      </div>
+    </header>
+
+    <section>
+      <div class="section-head">
+        <h2>节点总览</h2>
+      </div>
+      <div id="providers-grid" class="grid"></div>
+    </section>
+
+    <section>
+      <div class="section-head">
+        <h2>场景库管理与实时路由预览</h2>
+      </div>
+      <div class="panel">
+        <div class="profile-toolbar">
+          <label class="muted" for="profile-select">场景</label>
+          <select id="profile-select"></select>
+          <label class="muted" for="strategy-select">策略</label>
+          <select id="strategy-select">
+            <option value="fallback">fallback</option>
+            <option value="burn-first">burn-first</option>
+          </select>
+          <button id="btn-save-profile" class="primary">保存配置</button>
+        </div>
+        <div id="candidates-list" class="candidate-list"></div>
+        <div id="pick-preview" class="pick-box">加载路由预览中...</div>
+      </div>
+    </section>
+
+    <section>
+      <div class="section-head">
+        <h2>切换日志</h2>
+        <button id="btn-refresh-events" class="small">刷新日志</button>
+      </div>
+      <div class="panel table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>时间 (UTC)</th>
+              <th>事件</th>
+              <th>场景</th>
+              <th>节点 / 模型</th>
+              <th>原因</th>
+            </tr>
+          </thead>
+          <tbody id="events-body">
+            <tr><td colspan="5" class="muted">暂无记录</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </div>
+
+  <div id="toast" class="toast"></div>
+
+  <script>
+    const state = {
+      token: new URLSearchParams(window.location.search).get("token") || "",
+      status: null,
+      profilesData: null,
+      activeProfile: "",
+      draftStrategy: "fallback",
+      draftCandidates: [],
+    };
+
+    function authHeaders(extra = {}) {
+      const headers = { ...extra };
+      if (state.token) {
+        headers["Authorization"] = `Bearer ${state.token}`;
+      }
+      return headers;
+    }
+
+    async function apiFetch(url, options = {}) {
+      const res = await fetch(url, {
+        ...options,
+        headers: authHeaders(options.headers || {}),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || `HTTP ${res.status}`);
+      }
+      return data;
+    }
+
+    function showToast(msg) {
+      const el = document.getElementById("toast");
+      el.textContent = msg;
+      el.classList.add("show");
+      clearTimeout(showToast._t);
+      showToast._t = setTimeout(() => el.classList.remove("show"), 2400);
+    }
+
+    function escapeHtml(value) {
+      return String(value ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    function formatCountdown(iso) {
+      if (!iso) return "";
+      const ms = Date.parse(iso) - Date.now();
+      if (!Number.isFinite(ms) || ms <= 0) return "即将重置";
+      const mins = Math.floor(ms / 60000);
+      if (mins < 60) return `${Math.max(1, mins)}m`;
+      const hrs = Math.floor(mins / 60);
+      const remMins = mins % 60;
+      if (hrs < 24) return remMins ? `${hrs}h ${remMins}m` : `${hrs}h`;
+      const days = Math.floor(hrs / 24);
+      return `${days}d ${hrs % 24}h`;
+    }
+
+    function renderProviders() {
+      const grid = document.getElementById("providers-grid");
+      const providers = (state.status && state.status.providers) || {};
+      const names = Object.keys(providers);
+      if (!names.length) {
+        grid.innerHTML = '<div class="muted">暂无已配置供应商</div>';
+        return;
+      }
+      grid.innerHTML = names.map((name) => {
+        const p = providers[name];
+        const inCooldown = p.cooldown_until && Date.parse(p.cooldown_until) > Date.now();
+        let badgeClass = "ok";
+        let badgeText = "可用";
+        if (!p.enabled) {
+          badgeClass = "";
+          badgeText = "已禁用";
+        } else if (inCooldown) {
+          badgeClass = "warn";
+          badgeText = `冷却 ${formatCountdown(p.cooldown_until)}`;
+        } else if (!p.installed) {
+          badgeClass = "danger";
+          badgeText = "未安装";
+        } else if (!p.authenticated) {
+          badgeClass = "danger";
+          badgeText = "未登录";
+        } else if (!p.healthy) {
+          badgeClass = "danger";
+          badgeText = "异常";
+        }
+
+        const windowsHtml = (p.windows || []).length
+          ? p.windows.map((w) => {
+              const pct = Math.max(0, Math.min(100, Number(w.remaining_pct) || 0));
+              const barClass = pct <= 15 ? "danger" : (pct <= 35 ? "warn" : "");
+              const resetText = w.resets_at ? ` · 重置 ${formatCountdown(w.resets_at)}` : "";
+              return `
+                <div class="window-row">
+                  <div class="window-label">
+                    <span>${escapeHtml(w.name)}${escapeHtml(resetText)}</span>
+                    <strong>${pct.toFixed(0)}%</strong>
+                  </div>
+                  <div class="bar-track">
+                    <div class="bar-fill ${barClass}" style="width:${pct}%"></div>
+                  </div>
+                </div>
+              `;
+            }).join("")
+          : `<div class="muted">${escapeHtml(p.error || "无额度窗口数据")}</div>`;
+
+        const cooldownNote = inCooldown && p.cooldown_reason
+          ? `<div class="muted">冷却原因: ${escapeHtml(p.cooldown_reason)}</div>`
+          : "";
+
+        const actionBtn = inCooldown
+          ? `<button class="small" onclick="clearCooldown('${escapeHtml(name)}')">解除冷却</button>`
+          : `<button class="small danger" onclick="setCooldown('${escapeHtml(name)}')">熔断 15m</button>`;
+
+        return `
+          <div class="card">
+            <div class="card-top">
+              <span class="provider-name">${escapeHtml(name)}</span>
+              <span class="badge ${badgeClass}">${escapeHtml(badgeText)}</span>
+            </div>
+            ${windowsHtml}
+            ${cooldownNote}
+            <div class="card-actions">${actionBtn}</div>
+          </div>
+        `;
+      }).join("");
+    }
+
+    function renderProfileControls() {
+      const data = state.profilesData;
+      if (!data) return;
+      const select = document.getElementById("profile-select");
+      const names = Object.keys(data.profiles || {});
+      if (!state.activeProfile || !data.profiles[state.activeProfile]) {
+        state.activeProfile = data.default_profile && data.profiles[data.default_profile]
+          ? data.default_profile
+          : (names[0] || "");
+      }
+      select.innerHTML = names.map((n) =>
+        `<option value="${escapeHtml(n)}" ${n === state.activeProfile ? "selected" : ""}>${escapeHtml(n)}</option>`
+      ).join("");
+      loadDraftFromActiveProfile();
+    }
+
+    function loadDraftFromActiveProfile() {
+      const profile = state.profilesData?.profiles?.[state.activeProfile];
+      if (!profile) return;
+      state.draftStrategy = profile.strategy || "fallback";
+      state.draftCandidates = (profile.candidates || []).map((c) => ({ ...c }));
+      document.getElementById("strategy-select").value = state.draftStrategy;
+      renderCandidates();
+      refreshPickPreview();
+    }
+
+    function renderCandidates() {
+      const list = document.getElementById("candidates-list");
+      const efforts = ["", ...(state.profilesData?.valid_reasoning_efforts || [])];
+      if (!state.draftCandidates.length) {
+        list.innerHTML = '<div class="muted">无候选节点</div>';
+        return;
+      }
+      list.innerHTML = state.draftCandidates.map((c, idx) => {
+        const effortOptions = efforts.map((e) => {
+          const label = e || "(默认)";
+          const selected = (c.reasoning_effort || "") === e ? "selected" : "";
+          return `<option value="${escapeHtml(e)}" ${selected}>${escapeHtml(label)}</option>`;
+        }).join("");
+        return `
+          <div class="candidate-row">
+            <div class="order-btns">
+              <button class="small" onclick="moveCandidate(${idx}, -1)" ${idx === 0 ? "disabled" : ""}>↑</button>
+              <button class="small" onclick="moveCandidate(${idx}, 1)" ${idx === state.draftCandidates.length - 1 ? "disabled" : ""}>↓</button>
+            </div>
+            <div class="candidate-info">
+              <div class="candidate-title">${escapeHtml(c.provider)} / ${escapeHtml(c.model)}</div>
+              <div class="candidate-sub">优先级 #${idx + 1}</div>
+            </div>
+            <label class="muted" style="font-size:0.78rem;">effort</label>
+            <select onchange="updateEffort(${idx}, this.value)">${effortOptions}</select>
+          </div>
+        `;
+      }).join("");
+    }
+
+    window.moveCandidate = function(idx, delta) {
+      const target = idx + delta;
+      if (target < 0 || target >= state.draftCandidates.length) return;
+      const copy = [...state.draftCandidates];
+      [copy[idx], copy[target]] = [copy[target], copy[idx]];
+      state.draftCandidates = copy;
+      renderCandidates();
+    };
+
+    window.updateEffort = function(idx, value) {
+      if (!state.draftCandidates[idx]) return;
+      state.draftCandidates[idx].reasoning_effort = value || null;
+    };
+
+    window.setCooldown = async function(provider) {
+      try {
+        await apiFetch("/api/cooldown", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ provider, minutes: 15, reason: "manual" }),
+        });
+        showToast(`已熔断 ${provider} (15 分钟)`);
+        await Promise.all([refreshStatus(false), refreshPickPreview(), refreshEvents()]);
+      } catch (err) {
+        showToast(`操作失败: ${err.message}`);
+      }
+    };
+
+    window.clearCooldown = async function(provider) {
+      try {
+        await apiFetch(`/api/cooldown/${encodeURIComponent(provider)}`, { method: "DELETE" });
+        showToast(`已解除 ${provider} 冷却`);
+        await Promise.all([refreshStatus(false), refreshPickPreview(), refreshEvents()]);
+      } catch (err) {
+        showToast(`操作失败: ${err.message}`);
+      }
+    };
+
+    async function refreshStatus(forceRefresh = false) {
+      const qs = forceRefresh ? "?refresh=1" : "";
+      state.status = await apiFetch(`/api/status${qs}`);
+      document.getElementById("last-updated").textContent = `更新: ${state.status.checked_at || ""}`;
+      renderProviders();
+    }
+
+    async function refreshProfiles() {
+      state.profilesData = await apiFetch("/api/profiles");
+      renderProfileControls();
+    }
+
+    async function refreshPickPreview() {
+      const box = document.getElementById("pick-preview");
+      if (!state.activeProfile) {
+        box.textContent = "未选择场景";
+        return;
+      }
+      try {
+        const res = await apiFetch(`/api/pick?profile=${encodeURIComponent(state.activeProfile)}`);
+        const sel = res.selected
+          ? `<strong>当前命中:</strong> ${escapeHtml(res.selected.provider)} / ${escapeHtml(res.selected.model)}${res.selected.reasoning_effort ? ` (effort=${escapeHtml(res.selected.reasoning_effort)})` : ""}`
+          : `<strong>当前命中:</strong> <span style="color:var(--danger)">无可用节点</span>`;
+        const skips = (res.skipped || []).length
+          ? `<ul class="skip-list">${res.skipped.map((s) => `<li>跳过 ${escapeHtml(s.provider)}/${escapeHtml(s.model)}: ${escapeHtml(s.reason)}</li>`).join("")}</ul>`
+          : `<div class="muted" style="margin-top:4px;">无跳过节点</div>`;
+        box.innerHTML = `${sel}${skips}`;
+      } catch (err) {
+        box.textContent = `预览失败: ${err.message}`;
+      }
+    }
+
+    async function refreshEvents() {
+      const tbody = document.getElementById("events-body");
+      try {
+        const data = await apiFetch("/api/events?limit=50");
+        const events = data.events || [];
+        if (!events.length) {
+          tbody.innerHTML = '<tr><td colspan="5" class="muted">暂无记录</td></tr>';
+          return;
+        }
+        tbody.innerHTML = events.map((e) => `
+          <tr>
+            <td>${escapeHtml(e.timestamp)}</td>
+            <td><span class="badge">${escapeHtml(e.kind)}</span></td>
+            <td>${escapeHtml(e.profile || "-")}</td>
+            <td>${escapeHtml([e.provider, e.model].filter(Boolean).join(" / ") || "-")}</td>
+            <td>${escapeHtml(e.reason || "-")}</td>
+          </tr>
+        `).join("");
+      } catch (err) {
+        tbody.innerHTML = `<tr><td colspan="5" class="muted">加载失败: ${escapeHtml(err.message)}</td></tr>`;
+      }
+    }
+
+    document.getElementById("btn-refresh").addEventListener("click", async () => {
+      try {
+        await Promise.all([refreshStatus(true), refreshPickPreview(), refreshEvents()]);
+        showToast("状态已刷新");
+      } catch (err) {
+        showToast(`刷新失败: ${err.message}`);
+      }
+    });
+
+    document.getElementById("profile-select").addEventListener("change", (e) => {
+      state.activeProfile = e.target.value;
+      loadDraftFromActiveProfile();
+    });
+
+    document.getElementById("strategy-select").addEventListener("change", (e) => {
+      state.draftStrategy = e.target.value;
+    });
+
+    document.getElementById("btn-save-profile").addEventListener("click", async () => {
+      if (!state.activeProfile) return;
+      try {
+        const candidates = state.draftCandidates.map((c) => {
+          const item = { provider: c.provider, model: c.model };
+          if (c.reasoning_effort) item.reasoning_effort = c.reasoning_effort;
+          if (c.extra_args && c.extra_args.length) item.extra_args = c.extra_args;
+          return item;
+        });
+        await apiFetch(`/api/profiles/${encodeURIComponent(state.activeProfile)}`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            strategy: state.draftStrategy,
+            candidates,
+          }),
+        });
+        showToast(`已保存场景 ${state.activeProfile}`);
+        await Promise.all([refreshProfiles(), refreshEvents()]);
+      } catch (err) {
+        showToast(`保存失败: ${err.message}`);
+      }
+    });
+
+    document.getElementById("btn-refresh-events").addEventListener("click", refreshEvents);
+
+    (async function init() {
+      try {
+        await Promise.all([refreshStatus(false), refreshProfiles(), refreshEvents()]);
+      } catch (err) {
+        showToast(`初始化失败: ${err.message}`);
+      }
+    })();
+  </script>
+</body>
+</html>
