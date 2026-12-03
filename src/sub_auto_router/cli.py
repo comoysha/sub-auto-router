@@ -522,9 +522,9 @@ def _handle_run(args: argparse.Namespace) -> int:
 
 def _handle_serve(args: argparse.Namespace) -> int:
     env = load_env_settings()
-    host = args.host or str(env.get("host") or "127.0.0.1")
-    port = args.port if args.port is not None else int(env.get("port") or 8787)
-    token = args.token if args.token is not None else str(env.get("token") or "")
+    host = args.host or env.host or "127.0.0.1"
+    port = args.port if args.port is not None else (env.port or 8787)
+    token = args.token if args.token is not None else (env.token or "")
     run_server(
         host,
         port,

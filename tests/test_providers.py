@@ -402,19 +402,44 @@ class KimiProviderTests(unittest.TestCase):
 
 class GrokProviderTests(unittest.TestCase):
     def test_probe_installed_and_missing(self) -> None:
-        provider = GrokProvider()
-        with mock.patch.object(GrokProvider, "find_binary", return_value="/mock/grok"):
-            ok = provider.probe()
-        self.assertTrue(ok.installed)
-        self.assertTrue(ok.authenticated)
-        self.assertTrue(ok.healthy)
-        self.assertEqual(ok.windows, [])
+        with tempfile.TemporaryDirectory() as tmp:
+            provider = GrokProvider(auth_path=Path(tmp) / "missing-auth.json")
+            with mock.patch.object(GrokProvider, "find_binary", return_value="/mock/grok"):
+                ok = provider.probe()
+            self.assertTrue(ok.installed)
+            self.assertTrue(ok.authenticated)
+            self.assertTrue(ok.healthy)
+            self.assertEqual(ok.windows, [])
 
-        with mock.patch.object(GrokProvider, "find_binary", return_value=None):
-            missing = provider.probe()
-        self.assertFalse(missing.installed)
-        self.assertFalse(missing.authenticated)
-        self.assertFalse(missing.healthy)
+            with mock.patch.object(GrokProvider, "find_binary", return_value=None):
+                missing = provider.probe()
+            self.assertFalse(missing.installed)
+            self.assertFalse(missing.authenticated)
+            self.assertFalse(missing.healthy)
+
+    def test_probe_reads_grok_session_and_parses_weekly_quota(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            auth_file = Path(tmp) / "auth.json"
+            auth_file.write_text(
+                json.dumps({"cursor::session": {"key": "header.payload.sig"}}),
+                encoding="utf-8",
+            )
+
+            def fake_post(url: str, token: str, timeout: float) -> dict[str, object]:
+                self.assertEqual(token, "header.payload.sig")
+                if url.endswith("GetCurrentPeriodUsage"):
+                    return {"planUsage": {"totalPercentUsed": 38.85}, "billingCycleEnd": 1796784882000}
+                return {"planInfo": {"includedUsageResetsAt": 1796784882000}}
+
+            provider = GrokProvider(auth_path=auth_file, post_fn=fake_post)
+            with mock.patch.object(GrokProvider, "find_binary", return_value="/mock/grok"):
+                status = provider.probe()
+            self.assertTrue(status.installed)
+            self.assertTrue(status.authenticated)
+            self.assertTrue(status.healthy)
+            self.assertEqual(len(status.windows), 1)
+            self.assertEqual(status.windows[0].name, "weekly")
+            self.assertAlmostEqual(status.windows[0].remaining_pct, 61.15)
 
     def test_build_command_and_rate_limit(self) -> None:
         provider = GrokProvider()
