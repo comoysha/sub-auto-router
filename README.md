@@ -54,25 +54,35 @@ profiles:
   coding:
     strategy: fallback
     candidates:
-      - provider: claude
-        model: claude-sonnet-4-5
       - provider: codex
-        model: gpt-5-codex
-        reasoning_effort: high
-      - provider: kimi
-        model: kimi-k2
+        model: gpt-6.2-sol
+        reasoning_effort: low
+      - provider: claude
+        model: claude-sonnet-5-5
+        reasoning_effort: low
+      - provider: antigravity
+        model: gemini-4-neon
+        reasoning_effort: low
 
   # 节奏优先（burn-first）：优先消耗即将重置或剩余比例更充裕的窗口，减少包月额度浪费
-  daily-chat:
+  burn-quota:
     strategy: burn-first
     candidates:
       - provider: codex
-        model: gpt-5-codex
-        reasoning_effort: medium
+        model: gpt-6.2-astra
+        reasoning_effort: low
+      - provider: claude
+        model: claude-opus-5-5
+        reasoning_effort: low
+      - provider: kimi
+        model: kimi-code/k3.1-pro
+        reasoning_effort: low
       - provider: grok
-        model: grok-code
+        model: grok-4.7
+        reasoning_effort: low
       - provider: antigravity
-        model: gemini-2.5-pro
+        model: gemini-4-carbon
+        reasoning_effort: low
 ```
 
 - **`strategy: fallback`**：按配置顺序依次检查，遇到未安装、额度耗尽、探测异常或冷却中的节点自动跳过。

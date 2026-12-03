@@ -39,13 +39,19 @@ class ConfigTests(unittest.TestCase):
         )
         self.assertIn("coding", config.profiles)
         self.assertIn("burn-quota", config.profiles)
+        self.assertIn("high", config.profiles)
+        self.assertIn("medium", config.profiles)
+        self.assertIn("low", config.profiles)
         self.assertEqual(config.profiles["coding"].strategy, "fallback")
         self.assertEqual(config.profiles["burn-quota"].strategy, "burn-first")
 
         # Verify reasoning_effort and extra_args exist in example candidates
         burn_candidates = config.profiles["burn-quota"].candidates
-        self.assertEqual(burn_candidates[0].reasoning_effort, "xhigh")
+        self.assertEqual(burn_candidates[0].reasoning_effort, "low")
         self.assertEqual(burn_candidates[-1].extra_args, ("--sandbox",))
+        for profile in config.profiles.values():
+            for cand in profile.candidates:
+                self.assertEqual(cand.reasoning_effort, "low")
 
     def test_fallback_to_example_when_missing(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -201,7 +207,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(code, 0)
         listed = json.loads(stdout.getvalue())
         names = {p["name"] for p in listed["profiles"]}
-        self.assertEqual(names, {"coding", "burn-quota"})
+        self.assertEqual(names, {"coding", "burn-quota", "high", "medium", "low"})
 
         stdout = io.StringIO()
         with redirect_stdout(stdout):
@@ -209,7 +215,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(code, 0)
         shown = json.loads(stdout.getvalue())
         self.assertEqual(shown["strategy"], "burn-first")
-        self.assertEqual(shown["candidates"][0]["reasoning_effort"], "xhigh")
+        self.assertEqual(shown["candidates"][0]["reasoning_effort"], "low")
 
         stdout = io.StringIO()
         with redirect_stdout(stdout):

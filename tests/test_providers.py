@@ -709,10 +709,15 @@ class GrokProviderTests(unittest.TestCase):
 
     def test_build_command_and_rate_limit(self) -> None:
         provider = GrokProvider()
-        candidate = Candidate(provider="grok", model="grok-code-fast-1", extra_args=("--no-memory",))
+        candidate = Candidate(
+            provider="grok",
+            model="grok-4.7",
+            reasoning_effort="low",
+            extra_args=("--no-memory",),
+        )
         self.assertEqual(
             provider.build_command(candidate, ["hello"]),
-            ["grok", "--model", "grok-code-fast-1", "--no-memory", "hello"],
+            ["grok", "--model", "grok-4.7", "--reasoning-effort", "low", "--no-memory", "hello"],
         )
         self.assertTrue(provider.is_rate_limit_error(1, "", "HTTP 429 Too Many Requests"))
         self.assertFalse(provider.is_rate_limit_error(2, "", "invalid CLI flag"))

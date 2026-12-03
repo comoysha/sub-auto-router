@@ -473,6 +473,8 @@ class GrokProvider(BaseProvider):
         cmd = [self.resolve_binary(config)]
         if candidate.model:
             cmd.extend(["--model", candidate.model])
+        if candidate.reasoning_effort:
+            cmd.extend(["--reasoning-effort", candidate.reasoning_effort])
         if candidate.extra_args:
             cmd.extend(candidate.extra_args)
         if args:
