@@ -2,12 +2,26 @@ from __future__ import annotations
 
 import argparse
 import json
+import shlex
 import sys
 from typing import Sequence
 
 from sub_auto_router.config import load_config, resolve_config_path, validate_config
-from sub_auto_router.models import RouteEvent, format_utc
+from sub_auto_router.models import ProviderStatus, RouteEvent, format_utc
+from sub_auto_router.providers import PROVIDERS, probe_all
+from sub_auto_router.router import pick_candidate
+from sub_auto_router.runner import run_profile
 from sub_auto_router.state import StateStore
+
+
+def _add_json_flag(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        default=argparse.SUPPRESS,
+        help="Output machine-readable JSON.",
+    )
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -29,6 +43,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--json",
         action="store_true",
         dest="as_json",
+        default=False,
         help="Output machine-readable JSON.",
     )
 
@@ -38,18 +53,22 @@ def _build_parser() -> argparse.ArgumentParser:
     profiles_parser = subparsers.add_parser("profiles", help="Inspect and validate routing profiles.")
     profiles_sub = profiles_parser.add_subparsers(dest="profiles_cmd", required=True)
 
-    profiles_sub.add_parser("list", help="List all configured profiles.")
+    list_profiles = profiles_sub.add_parser("list", help="List all configured profiles.")
+    _add_json_flag(list_profiles)
 
     show_parser = profiles_sub.add_parser("show", help="Show details for a single profile.")
     show_parser.add_argument("name", help="Profile name.")
+    _add_json_flag(show_parser)
 
-    profiles_sub.add_parser("validate", help="Validate the loaded configuration file.")
+    validate_parser = profiles_sub.add_parser("validate", help="Validate the loaded configuration file.")
+    _add_json_flag(validate_parser)
 
     # cooldown
     cooldown_parser = subparsers.add_parser("cooldown", help="Manage provider cooldown circuit breakers.")
     cooldown_sub = cooldown_parser.add_subparsers(dest="cooldown_cmd", required=True)
 
-    cooldown_sub.add_parser("list", help="List currently active provider cooldowns.")
+    cd_list = cooldown_sub.add_parser("list", help="List currently active provider cooldowns.")
+    _add_json_flag(cd_list)
 
     set_parser = cooldown_sub.add_parser("set", help="Put a provider into cooldown.")
     set_parser.add_argument("provider", help="Provider name (e.g. codex, claude, kimi).")
@@ -64,11 +83,115 @@ def _build_parser() -> argparse.ArgumentParser:
         default="manual",
         help="Reason for cooldown (default: manual).",
     )
+    _add_json_flag(set_parser)
 
     clear_parser = cooldown_sub.add_parser("clear", help="Clear a provider's active cooldown.")
     clear_parser.add_argument("provider", help="Provider name.")
+    _add_json_flag(clear_parser)
+
+    # status
+    status_parser = subparsers.add_parser("status", help="Show provider installation, quota, and cooldown status.")
+    _add_json_flag(status_parser)
+    status_parser.add_argument(
+        "--refresh",
+        action="store_true",
+        help="Bypass probe cache and refresh provider quota status.",
+    )
+    status_parser.add_argument(
+        "--provider",
+        action="append",
+        dest="providers",
+        default=None,
+        help="Filter by provider name (repeatable or comma-separated).",
+    )
+
+    # pick
+    pick_parser = subparsers.add_parser("pick", help="Select the best candidate for a profile without running it.")
+    pick_parser.add_argument(
+        "profile",
+        nargs="?",
+        default=None,
+        help="Profile name (defaults to defaults.profile in config).",
+    )
+    _add_json_flag(pick_parser)
+    pick_parser.add_argument(
+        "--refresh",
+        action="store_true",
+        help="Bypass probe cache before selecting a candidate.",
+    )
+
+    # run
+    run_parser = subparsers.add_parser(
+        "run",
+        help="Route and run the selected subscription CLI for a profile.",
+    )
+    run_parser.add_argument("profile", help="Profile name.")
+    run_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Select candidate and print command without executing it.",
+    )
+    run_parser.add_argument(
+        "--max-retries",
+        type=int,
+        default=3,
+        help="Maximum failover retries after rate-limit errors (default: 3).",
+    )
+    run_parser.add_argument(
+        "--refresh",
+        action="store_true",
+        help="Bypass probe cache on the initial routing attempt.",
+    )
+    _add_json_flag(run_parser)
+    run_parser.add_argument(
+        "extra_args",
+        nargs="*",
+        help="Arguments forwarded to the target CLI (prefix flags with '--').",
+    )
 
     return parser
+
+
+def _parse_provider_filter(raw_providers: Sequence[str] | None) -> list[str] | None:
+    if not raw_providers:
+        return None
+    names: list[str] = []
+    for item in raw_providers:
+        for part in item.split(","):
+            cleaned = part.strip()
+            if cleaned and cleaned not in names:
+                names.append(cleaned)
+    return names or None
+
+
+def _format_status_line(status: ProviderStatus) -> str:
+    if not status.installed:
+        state = "NOT_INSTALLED"
+    elif not status.authenticated:
+        state = "UNAUTH"
+    elif not status.healthy:
+        state = "ERROR"
+    elif status.cooldown_until:
+        state = "COOLDOWN"
+    else:
+        state = "OK"
+
+    parts = [f"{status.provider:12s} {state:13s}"]
+    if status.windows:
+        win_parts = []
+        for w in status.windows:
+            reset_note = f" resets {w.resets_at}" if w.resets_at else ""
+            win_parts.append(f"{w.name}={w.remaining_pct:.1f}%{reset_note}")
+        parts.append(" | ".join(win_parts))
+    elif state == "OK":
+        parts.append("no quota telemetry (runtime failover)")
+
+    if status.cooldown_until:
+        reason = f" ({status.cooldown_reason})" if status.cooldown_reason else ""
+        parts.append(f"cooldown until {status.cooldown_until}{reason}")
+    if status.error:
+        parts.append(f"error: {status.error}")
+    return "  ".join(parts)
 
 
 def _handle_profiles(args: argparse.Namespace) -> int:
@@ -228,14 +351,168 @@ def _handle_cooldown(args: argparse.Namespace) -> int:
     return 1
 
 
+def _handle_status(args: argparse.Namespace) -> int:
+    try:
+        config = load_config(args.config)
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    store = StateStore(state_dir=args.state_dir)
+    provider_names = _parse_provider_filter(args.providers)
+    statuses = probe_all(
+        config,
+        state_store=store,
+        refresh=bool(args.refresh),
+        provider_names=provider_names,
+    )
+
+    if args.as_json:
+        payload = {name: status.to_dict() for name, status in statuses.items()}
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return 0
+
+    for status in statuses.values():
+        print(_format_status_line(status))
+    return 0
+
+
+def _handle_pick(args: argparse.Namespace) -> int:
+    try:
+        config = load_config(args.config)
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    profile_name = args.profile or config.defaults.get("profile")
+    if not profile_name or profile_name not in config.profiles:
+        print(f"Error: Unknown profile '{profile_name}'", file=sys.stderr)
+        return 1
+
+    profile = config.profiles[profile_name]
+    store = StateStore(state_dir=args.state_dir)
+    provider_names = list(dict.fromkeys(c.provider for c in profile.candidates))
+    statuses = probe_all(
+        config,
+        state_store=store,
+        refresh=bool(args.refresh),
+        provider_names=provider_names,
+    )
+    decision = pick_candidate(profile_name, config, statuses)
+
+    command: list[str] | None = None
+    if decision.selected is not None:
+        adapter = PROVIDERS.get(decision.selected.provider)
+        if adapter is not None:
+            command = adapter.build_command(decision.selected, (), config=config)
+
+    if args.as_json:
+        payload = decision.to_dict()
+        payload["command"] = command
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return 0 if decision.selected is not None else 1
+
+    if decision.selected is None:
+        print(f"No eligible candidate for profile '{profile_name}' ({decision.strategy}).", file=sys.stderr)
+        for skip in decision.skipped:
+            print(f"  skipped {skip.provider}/{skip.model}: {skip.reason}", file=sys.stderr)
+        return 1
+
+    sel = decision.selected
+    effort = f" reasoning_effort={sel.reasoning_effort}" if sel.reasoning_effort else ""
+    print(f"Selected: {sel.provider}/{sel.model}{effort} (profile={profile_name}, strategy={decision.strategy})")
+    if command:
+        print(f"Command: {shlex.join(command)}")
+    for skip in decision.skipped:
+        print(f"  skipped {skip.provider}/{skip.model}: {skip.reason}")
+    return 0
+
+
+def _handle_run(args: argparse.Namespace) -> int:
+    try:
+        config = load_config(args.config)
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    if args.profile not in config.profiles:
+        print(f"Error: Unknown profile '{args.profile}'", file=sys.stderr)
+        return 1
+
+    extra_args = list(args.extra_args or []) + list(getattr(args, "forwarded_args", []) or [])
+    if extra_args and extra_args[0] == "--":
+        extra_args = extra_args[1:]
+
+    store = StateStore(state_dir=args.state_dir)
+    try:
+        result = run_profile(
+            args.profile,
+            extra_args,
+            config,
+            store,
+            dry_run=bool(args.dry_run),
+            max_retries=int(args.max_retries),
+            refresh=bool(args.refresh),
+        )
+    except (KeyError, ValueError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    if args.as_json:
+        print(json.dumps(result.to_dict(), indent=2, ensure_ascii=False))
+        return result.returncode
+
+    if args.dry_run:
+        if result.decision.selected is None or result.command is None:
+            print(f"Error: {result.error or 'No eligible candidate available'}", file=sys.stderr)
+            for skip in result.decision.skipped:
+                print(f"  skipped {skip.provider}/{skip.model}: {skip.reason}", file=sys.stderr)
+            return result.returncode
+        sel = result.decision.selected
+        print(f"Dry run: {sel.provider}/{sel.model} (profile={args.profile})")
+        print(shlex.join(result.command))
+        return 0
+
+    if result.stdout:
+        sys.stdout.write(result.stdout)
+        if not result.stdout.endswith("\n"):
+            sys.stdout.write("\n")
+    if result.stderr:
+        sys.stderr.write(result.stderr)
+        if not result.stderr.endswith("\n"):
+            sys.stderr.write("\n")
+    elif result.error:
+        print(f"Error: {result.error}", file=sys.stderr)
+    return result.returncode
+
+
 def main(argv: Sequence[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    forwarded_args: list[str] = []
+    if "--" in raw_argv:
+        sep_idx = raw_argv.index("--")
+        cli_argv = raw_argv[:sep_idx]
+        forwarded_args = raw_argv[sep_idx + 1 :]
+    else:
+        cli_argv = raw_argv
+
     parser = _build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(cli_argv)
+    args.forwarded_args = forwarded_args
+
+    if forwarded_args and args.command != "run":
+        parser.error(f"Unexpected arguments after '--': {' '.join(forwarded_args)}")
 
     if args.command == "profiles":
         return _handle_profiles(args)
     if args.command == "cooldown":
         return _handle_cooldown(args)
+    if args.command == "status":
+        return _handle_status(args)
+    if args.command == "pick":
+        return _handle_pick(args)
+    if args.command == "run":
+        return _handle_run(args)
     return 1
 
 
