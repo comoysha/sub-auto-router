@@ -1,0 +1,241 @@
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+from typing import Any, Callable, Mapping, Sequence
+
+from sub_auto_router.models import (
+    Candidate,
+    ProviderConfig,
+    ProviderStatus,
+    QuotaWindow,
+    RouterConfig,
+    format_utc,
+    utc_now,
+)
+from sub_auto_router.providers.base import (
+    BaseProvider,
+    clamp_pct,
+    parse_reset_timestamp,
+)
+
+WINDOW_SECONDS_MAP: dict[str, int] = {
+    "5h": 5 * 3600,
+    "weekly": 7 * 86400,
+}
+
+_UNAUTH_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"not\s+logged\s+in", re.IGNORECASE),
+    re.compile(r"unauthenticated", re.IGNORECASE),
+    re.compile(r"login\s+required", re.IGNORECASE),
+    re.compile(r"unauthorized|\b401\b", re.IGNORECASE),
+)
+
+CommandRunner = Callable[[list[str], float], subprocess.CompletedProcess[str]]
+
+
+def _default_command_runner(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+        check=False,
+    )
+
+
+def parse_antigravity_usage_report(report: Any) -> list[QuotaWindow]:
+    """Parse 5h and weekly quota windows from `agy --print /usage --output-format json`."""
+    if not isinstance(report, Mapping):
+        return []
+    command = report.get("command")
+    if report.get("status") != "SUCCESS" or not isinstance(command, Mapping):
+        return []
+    if command.get("name") != "usage":
+        return []
+
+    data = command.get("data")
+    raw_groups = data.get("groups") if isinstance(data, Mapping) else None
+    if not isinstance(raw_groups, list):
+        return []
+
+    parsed_groups: list[tuple[str, list[tuple[str, float, str | None, int]]]] = []
+    for group in raw_groups:
+        if not isinstance(group, Mapping):
+            continue
+        raw_name = str(group.get("name") or "")
+        group_name = " ".join(raw_name.replace("|", " ").split())
+        if not group_name or group_name.startswith("-"):
+            continue
+        buckets = group.get("buckets")
+        if not isinstance(buckets, list):
+            continue
+        entries: list[tuple[str, float, str | None, int]] = []
+        for bucket in buckets:
+            if not isinstance(bucket, Mapping):
+                continue
+            window_key = bucket.get("window")
+            if not isinstance(window_key, str) or window_key not in WINDOW_SECONDS_MAP:
+                continue
+            if bucket.get("disabled"):
+                continue
+            remaining = bucket.get("remaining_fraction")
+            if isinstance(remaining, bool) or not isinstance(remaining, (int, float)):
+                continue
+            if not (0.0 <= float(remaining) <= 1.0):
+                continue
+            remaining_pct = clamp_pct(float(remaining) * 100.0)
+            resets_at = parse_reset_timestamp(bucket.get("reset_time"))
+            entries.append((window_key, remaining_pct, resets_at, WINDOW_SECONDS_MAP[window_key]))
+        if entries:
+            parsed_groups.append((group_name, entries))
+
+    multiple_groups = len(parsed_groups) > 1
+    windows: list[QuotaWindow] = []
+    for group_name, entries in parsed_groups:
+        for window_key, remaining_pct, resets_at, span_seconds in entries:
+            win_name = f"{group_name}/{window_key}" if multiple_groups else window_key
+            windows.append(
+                QuotaWindow(
+                    name=win_name,
+                    remaining_pct=remaining_pct,
+                    resets_at=resets_at,
+                    window_seconds=span_seconds,
+                )
+            )
+    return windows
+
+
+class AntigravityProvider(BaseProvider):
+    """Read-only adapter for Antigravity CLI (`agy`)."""
+
+    name = "antigravity"
+    default_binary = "agy"
+
+    def __init__(self, *, command_runner: CommandRunner | None = None) -> None:
+        self._command_runner = command_runner or _default_command_runner
+
+    def probe(
+        self,
+        config: ProviderConfig | RouterConfig | None = None,
+        timeout: float = 10,
+    ) -> ProviderStatus:
+        checked_at = format_utc(utc_now())
+        try:
+            binary_path = self.find_binary(config)
+            if not binary_path:
+                return ProviderStatus(
+                    provider=self.name,
+                    installed=False,
+                    authenticated=False,
+                    healthy=False,
+                    windows=[],
+                    error=f"CLI binary not found: {self.resolve_binary(config)}",
+                    checked_at=checked_at,
+                )
+
+            print_timeout_s = max(1, int(timeout))
+            cmd = [
+                binary_path,
+                "--print",
+                "/usage",
+                "--output-format",
+                "json",
+                "--print-timeout",
+                f"{print_timeout_s}s",
+                "--log-file",
+                os.devnull,
+                "--settings",
+                '{"disableSlashCommands":false}',
+            ]
+            try:
+                proc = self._command_runner(cmd, float(timeout) + 5.0)
+            except subprocess.TimeoutExpired:
+                return ProviderStatus(
+                    provider=self.name,
+                    installed=True,
+                    authenticated=True,
+                    healthy=False,
+                    windows=[],
+                    error="Antigravity /usage probe timed out",
+                    checked_at=checked_at,
+                )
+
+            combined_err = f"{proc.stdout or ''}\n{proc.stderr or ''}"
+            if proc.returncode != 0:
+                unauth = any(p.search(combined_err) for p in _UNAUTH_PATTERNS)
+                detail = (proc.stderr or proc.stdout or "").strip().splitlines()
+                summary = detail[0][:160] if detail else f"exit code {proc.returncode}"
+                return ProviderStatus(
+                    provider=self.name,
+                    installed=True,
+                    authenticated=not unauth,
+                    healthy=False,
+                    windows=[],
+                    error=f"Antigravity /usage failed: {summary}",
+                    checked_at=checked_at,
+                )
+
+            try:
+                report = json.loads(proc.stdout)
+            except json.JSONDecodeError:
+                return ProviderStatus(
+                    provider=self.name,
+                    installed=True,
+                    authenticated=True,
+                    healthy=False,
+                    windows=[],
+                    error="Invalid JSON output from Antigravity /usage",
+                    checked_at=checked_at,
+                )
+
+            windows = parse_antigravity_usage_report(report)
+            if not windows:
+                return ProviderStatus(
+                    provider=self.name,
+                    installed=True,
+                    authenticated=True,
+                    healthy=False,
+                    windows=[],
+                    error="No usable quota windows in Antigravity /usage output",
+                    checked_at=checked_at,
+                )
+
+            return ProviderStatus(
+                provider=self.name,
+                installed=True,
+                authenticated=True,
+                healthy=True,
+                windows=windows,
+                error=None,
+                checked_at=checked_at,
+            )
+        except Exception as exc:
+            return self.make_error_status(
+                f"Antigravity probe failed: {exc}",
+                installed=False,
+                authenticated=False,
+            )
+
+    def build_command(
+        self,
+        candidate: Candidate,
+        args: Sequence[str] = (),
+        *,
+        config: ProviderConfig | RouterConfig | None = None,
+    ) -> list[str]:
+        cmd = [self.resolve_binary(config)]
+        if candidate.model:
+            cmd.extend(["--model", candidate.model])
+        if candidate.reasoning_effort:
+            cmd.extend(["--effort", candidate.reasoning_effort])
+        if candidate.extra_args:
+            cmd.extend(candidate.extra_args)
+        if args:
+            cmd.extend(args)
+        return cmd
