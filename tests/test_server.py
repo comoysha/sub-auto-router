@@ -332,6 +332,16 @@ class ServerAuthAndFallbackTests(unittest.TestCase):
                     checked_at=format_utc(),
                 )
             )
+            store.save_status(
+                ProviderStatus(
+                    provider="claude",
+                    installed=True,
+                    authenticated=True,
+                    healthy=True,
+                    windows=[QuotaWindow(name="5h", remaining_pct=88.0)],
+                    checked_at=format_utc(),
+                )
+            )
             store.append_event(
                 RouteEvent(
                     timestamp=format_utc(),

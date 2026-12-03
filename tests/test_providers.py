@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
+import sqlite3
 import subprocess
 import tempfile
 import unittest
+import urllib.error
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Mapping
@@ -36,6 +39,37 @@ def _make_fake_jwt(exp: float) -> str:
     header = base64.urlsafe_b64encode(json.dumps({"alg": "HS256"}).encode()).decode().rstrip("=")
     payload = base64.urlsafe_b64encode(json.dumps({"exp": exp}).encode()).decode().rstrip("=")
     return f"{header}.{payload}.sig"
+
+
+def _write_cursor_state_db(path: Path, token_value: str) -> None:
+    con = sqlite3.connect(path)
+    con.execute("CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT)")
+    con.execute(
+        "INSERT INTO ItemTable (key, value) VALUES (?, ?)",
+        ("cursorAuth/accessToken", token_value),
+    )
+    con.commit()
+    con.close()
+
+
+def _encrypt_cursor_safe_storage(plaintext: str, storage_key: str) -> str:
+    derived_key = hashlib.pbkdf2_hmac("sha1", storage_key.encode("utf-8"), b"saltysalt", 1003, 16)
+    proc = subprocess.run(
+        [
+            "openssl",
+            "enc",
+            "-e",
+            "-aes-128-cbc",
+            "-K",
+            derived_key.hex(),
+            "-iv",
+            "20" * 16,
+        ],
+        input=plaintext.encode("utf-8"),
+        capture_output=True,
+        check=True,
+    )
+    return "cursor-safe-storage:v1:" + base64.b64encode(b"v10" + proc.stdout).decode("ascii")
 
 
 class _BrokenProvider(BaseProvider):
@@ -345,7 +379,7 @@ class KimiProviderTests(unittest.TestCase):
             self.assertEqual(status.windows[1].resets_at, "2026-06-14T00:00:00Z")
             self.assertEqual(status.windows[1].window_seconds, 30 * 86400)
 
-    def test_probe_expired_token_never_refreshes_and_returns_unauthenticated(self) -> None:
+    def test_probe_expired_cli_oauth_token_never_refreshes_and_returns_unauthenticated(self) -> None:
         now_ts = 1_800_000_000.0
         expired_jwt = _make_fake_jwt(now_ts - 60)
         http_called = False
@@ -353,25 +387,21 @@ class KimiProviderTests(unittest.TestCase):
         def fail_if_called(*args, **kwargs):
             nonlocal http_called
             http_called = True
-            raise AssertionError("HTTP must not be called for expired token")
+            raise AssertionError("HTTP must not be called for expired CLI OAuth token")
 
         with tempfile.TemporaryDirectory() as tmp:
-            cfg_path = Path(tmp) / "config.json"
-            cfg_path.write_text(
+            cli_cred = Path(tmp) / "kimi-code.json"
+            cli_cred.write_text(
                 json.dumps(
                     {
-                        "credentials": {
-                            "kimiWeb": {
-                                "accessToken": expired_jwt,
-                                "refreshToken": "must-not-be-used",
-                            }
-                        }
+                        "access_token": expired_jwt,
+                        "refresh_token": "oauth-refresh-must-never-be-consumed",
                     }
                 ),
                 encoding="utf-8",
             )
             provider = KimiProvider(
-                config_path=cfg_path,
+                config_path=cli_cred,
                 http_post=fail_if_called,
                 now_fn=lambda: now_ts,
             )
@@ -383,6 +413,143 @@ class KimiProviderTests(unittest.TestCase):
         self.assertFalse(status.authenticated)
         self.assertFalse(status.healthy)
         self.assertIn("expired", (status.error or "").lower())
+
+    def test_probe_expired_web_token_disabled_refresh_never_calls_http(self) -> None:
+        now_ts = 1_800_000_000.0
+        expired_jwt = _make_fake_jwt(now_ts - 60)
+        http_called = False
+
+        def fail_if_called(*args, **kwargs):
+            nonlocal http_called
+            http_called = True
+            raise AssertionError("HTTP must not be called when refresh is disabled")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.json"
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "credentials": {
+                            "kimiWeb": {
+                                "accessToken": expired_jwt,
+                                "refreshToken": "unused-refresh",
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            provider = KimiProvider(
+                config_path=cfg_path,
+                http_post=fail_if_called,
+                now_fn=lambda: now_ts,
+                allow_non_rotating_refresh=False,
+            )
+            with mock.patch.object(KimiProvider, "find_binary", return_value="/mock/kimi"):
+                status = provider.probe()
+
+        self.assertFalse(http_called)
+        self.assertTrue(status.installed)
+        self.assertFalse(status.authenticated)
+        self.assertFalse(status.healthy)
+        self.assertIn("expired", (status.error or "").lower())
+
+    def test_probe_expired_web_token_mints_in_memory_without_writing_config(self) -> None:
+        now_ts = 1_800_000_000.0
+        expired_jwt = _make_fake_jwt(now_ts - 120)
+        minted_jwt = _make_fake_jwt(now_ts + 900)
+        calls: list[str] = []
+
+        def fake_post(url: str, payload: Mapping[str, Any], headers: Mapping[str, str], timeout: float):
+            calls.append(url)
+            if url.endswith("RefreshToken"):
+                self.assertEqual(payload, {"refreshToken": "web-refresh-token"})
+                return 200, {
+                    "accessToken": minted_jwt,
+                    "refreshToken": "discarded-new-refresh-token",
+                }
+            self.assertEqual(headers.get("Authorization"), f"Bearer {minted_jwt}")
+            if url.endswith("GetUsages"):
+                return 200, {
+                    "totalQuota": {"limit": "100", "used": "8", "remaining": "92"},
+                }
+            return 200, {
+                "purchaseSubscription": {
+                    "currentStartTime": "2026-12-01T00:00:00Z",
+                    "nextBillingTime": "2026-12-31T00:00:00Z",
+                }
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.json"
+            original_content = json.dumps(
+                {
+                    "credentials": {
+                        "kimiWeb": {
+                            "accessToken": expired_jwt,
+                            "refreshToken": "web-refresh-token",
+                        }
+                    }
+                }
+            )
+            cfg_path.write_text(original_content, encoding="utf-8")
+            provider = KimiProvider(
+                config_path=cfg_path,
+                http_post=fake_post,
+                now_fn=lambda: now_ts,
+            )
+            with mock.patch.object(KimiProvider, "find_binary", return_value="/mock/kimi"):
+                first = provider.probe()
+                second = provider.probe()
+
+            # Read-only guarantee: desktop config is byte-for-byte untouched.
+            self.assertEqual(cfg_path.read_text(encoding="utf-8"), original_content)
+
+        self.assertTrue(first.healthy)
+        self.assertTrue(second.healthy)
+        self.assertEqual(len(first.windows), 1)
+        self.assertEqual(first.windows[0].name, "cycle")
+        self.assertAlmostEqual(first.windows[0].remaining_pct, 92.0)
+        # Minted token reused in memory on second probe (only 1 RefreshToken call total).
+        self.assertEqual(sum(1 for u in calls if u.endswith("RefreshToken")), 1)
+
+    def test_probe_enumerates_multiple_candidate_paths_and_falls_back_on_401(self) -> None:
+        now_ts = 1_800_000_000.0
+        newer_bad_jwt = _make_fake_jwt(now_ts + 1200)
+        older_good_jwt = _make_fake_jwt(now_ts + 600)
+        seen_auth: list[str] = []
+
+        def fake_post(url: str, payload: Mapping[str, Any], headers: Mapping[str, str], timeout: float):
+            auth = headers.get("Authorization", "")
+            if url.endswith("GetUsages"):
+                seen_auth.append(auth)
+                if auth == f"Bearer {newer_bad_jwt}":
+                    return 401, "unauthorized"
+                return 200, {"totalQuota": {"limit": "100", "remaining": "75"}}
+            return 200, {}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cli_path = root / "kimi-code.json"
+            cli_path.write_text(json.dumps({"access_token": newer_bad_jwt}), encoding="utf-8")
+            daimon_path = root / "config.json"
+            daimon_path.write_text(
+                json.dumps({"credentials": {"kimiWeb": {"accessToken": older_good_jwt}}}),
+                encoding="utf-8",
+            )
+            provider = KimiProvider(
+                config_paths=[daimon_path, cli_path],
+                http_post=fake_post,
+                now_fn=lambda: now_ts,
+                allow_non_rotating_refresh=False,
+            )
+            with mock.patch.object(KimiProvider, "find_binary", return_value="/mock/kimi"):
+                status = provider.probe()
+
+        self.assertTrue(status.healthy)
+        self.assertEqual(seen_auth, [f"Bearer {newer_bad_jwt}", f"Bearer {older_good_jwt}"])
+        self.assertEqual(len(status.windows), 1)
+        self.assertAlmostEqual(status.windows[0].remaining_pct, 75.0)
 
     def test_probe_missing_config_and_build_command(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -403,7 +570,10 @@ class KimiProviderTests(unittest.TestCase):
 class GrokProviderTests(unittest.TestCase):
     def test_probe_installed_and_missing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            provider = GrokProvider(auth_path=Path(tmp) / "missing-auth.json")
+            provider = GrokProvider(
+                auth_path=Path(tmp) / "missing-auth.json",
+                state_db_path=Path(tmp) / "missing-state.vscdb",
+            )
             with mock.patch.object(GrokProvider, "find_binary", return_value="/mock/grok"):
                 ok = provider.probe()
             self.assertTrue(ok.installed)
@@ -431,7 +601,11 @@ class GrokProviderTests(unittest.TestCase):
                     return {"planUsage": {"totalPercentUsed": 38.85}, "billingCycleEnd": 1796784882000}
                 return {"planInfo": {"includedUsageResetsAt": 1796784882000}}
 
-            provider = GrokProvider(auth_path=auth_file, post_fn=fake_post)
+            provider = GrokProvider(
+                auth_path=auth_file,
+                state_db_path=Path(tmp) / "missing.vscdb",
+                post_fn=fake_post,
+            )
             with mock.patch.object(GrokProvider, "find_binary", return_value="/mock/grok"):
                 status = provider.probe()
             self.assertTrue(status.installed)
@@ -440,6 +614,98 @@ class GrokProviderTests(unittest.TestCase):
             self.assertEqual(len(status.windows), 1)
             self.assertEqual(status.windows[0].name, "weekly")
             self.assertAlmostEqual(status.windows[0].remaining_pct, 61.15)
+
+    def test_probe_falls_back_to_encrypted_cursor_state_db_and_orders_by_exp(self) -> None:
+        now_ts = 1_800_000_000.0
+        expired_cli = _make_fake_jwt(now_ts - 3600)
+        fresh_desktop = _make_fake_jwt(now_ts + 7200)
+        storage_key = "test-safe-storage-secret"
+        encrypted_blob = _encrypt_cursor_safe_storage(fresh_desktop, storage_key)
+        seen_tokens: list[str] = []
+
+        def fake_post(url: str, token: str, timeout: float) -> dict[str, object]:
+            if url.endswith("GetCurrentPeriodUsage"):
+                seen_tokens.append(token)
+                return {"planUsage": {"totalPercentUsed": 20.0}, "billingCycleEnd": 1796784882000}
+            return {"planInfo": {"includedUsageResetsAt": 1796784882000}}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            auth_file = root / "auth.json"
+            auth_file.write_text(
+                json.dumps({"cursor::session": {"key": expired_cli}}),
+                encoding="utf-8",
+            )
+            db_path = root / "state.vscdb"
+            _write_cursor_state_db(db_path, encrypted_blob)
+
+            provider = GrokProvider(
+                auth_path=auth_file,
+                state_db_path=db_path,
+                post_fn=fake_post,
+                safe_storage_key_loader=lambda: storage_key,
+                now_fn=lambda: now_ts,
+                platform="darwin",
+            )
+            with mock.patch.object(GrokProvider, "find_binary", return_value="/mock/grok"):
+                status = provider.probe()
+
+        self.assertTrue(status.healthy)
+        self.assertEqual(seen_tokens, [fresh_desktop])
+        self.assertEqual(len(status.windows), 1)
+        self.assertAlmostEqual(status.windows[0].remaining_pct, 80.0)
+
+    def test_probe_tries_second_candidate_token_after_401_and_errors_when_all_fail(self) -> None:
+        now_ts = 1_800_000_000.0
+        longer_cli = _make_fake_jwt(now_ts + 86400)
+        shorter_desktop = _make_fake_jwt(now_ts + 3600)
+        seen_tokens: list[str] = []
+
+        def fallback_post(url: str, token: str, timeout: float) -> dict[str, object]:
+            if url.endswith("GetCurrentPeriodUsage"):
+                seen_tokens.append(token)
+                if token == longer_cli:
+                    raise urllib.error.HTTPError(url, 401, "Unauthorized", {}, None)
+                return {"planUsage": {"totalPercentUsed": 12.5}}
+            return {}
+
+        def all_401_post(url: str, token: str, timeout: float) -> dict[str, object]:
+            raise urllib.error.HTTPError(url, 401, "Unauthorized", {}, None)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            auth_file = root / "auth.json"
+            auth_file.write_text(
+                json.dumps({"cursor::session": {"key": longer_cli}}),
+                encoding="utf-8",
+            )
+            db_path = root / "state.vscdb"
+            _write_cursor_state_db(db_path, shorter_desktop)
+
+            provider = GrokProvider(
+                auth_path=auth_file,
+                state_db_path=db_path,
+                post_fn=fallback_post,
+                now_fn=lambda: now_ts,
+            )
+            with mock.patch.object(GrokProvider, "find_binary", return_value="/mock/grok"):
+                ok_status = provider.probe()
+
+            failing_provider = GrokProvider(
+                auth_path=auth_file,
+                state_db_path=db_path,
+                post_fn=all_401_post,
+                now_fn=lambda: now_ts,
+            )
+            with mock.patch.object(GrokProvider, "find_binary", return_value="/mock/grok"):
+                fail_status = failing_provider.probe()
+
+        self.assertTrue(ok_status.healthy)
+        self.assertEqual(seen_tokens, [longer_cli, shorter_desktop])
+        self.assertAlmostEqual(ok_status.windows[0].remaining_pct, 87.5)
+        self.assertFalse(fail_status.authenticated)
+        self.assertFalse(fail_status.healthy)
+        self.assertIn("401", fail_status.error or "")
 
     def test_build_command_and_rate_limit(self) -> None:
         provider = GrokProvider()
@@ -604,6 +870,98 @@ class ClaudeProviderTests(unittest.TestCase):
         self.assertEqual(status.windows[1].name, "7d")
         self.assertAlmostEqual(status.windows[1].remaining_pct, 57.5)
         self.assertEqual(status.windows[1].window_seconds, 604800)
+
+    def test_probe_enumerates_multiple_orgs_and_falls_back_to_limits_array(self) -> None:
+        secret_key = "sk-ant-test-multi-org"
+        visited_urls: list[str] = []
+
+        def fake_get(url: str, session_key: str, timeout: float):
+            visited_urls.append(url)
+            self.assertEqual(session_key, secret_key)
+            if url.endswith("/organizations"):
+                return 200, [
+                    {"uuid": "org-free-chat", "capabilities": ["chat"], "billing_type": "none"},
+                    {"uuid": "org-api-only", "capabilities": ["api"]},
+                    {"uuid": "org-paid-chat", "capabilities": ["chat"], "billing_type": "stripe_subscription"},
+                ]
+            if url.endswith("/organizations/org-paid-chat/usage"):
+                return 200, {
+                    "five_hour": None,
+                    "seven_day": None,
+                    "limits": [],
+                }
+            if url.endswith("/organizations/org-free-chat/usage"):
+                return 200, {
+                    "five_hour": None,
+                    "seven_day": None,
+                    "limits": [
+                        {
+                            "kind": "session",
+                            "group": "session",
+                            "percent": 15,
+                            "resets_at": "2026-06-01T16:00:00Z",
+                            "scope": None,
+                        },
+                        {
+                            "kind": "weekly_all",
+                            "group": "weekly",
+                            "percent": 30,
+                            "resets_at": "2026-06-07T00:00:00Z",
+                            "scope": None,
+                        },
+                    ],
+                }
+            if url.endswith("/organizations/org-api-only/usage"):
+                return 403, '{"error": "forbidden"}'
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        provider = ClaudeProvider(
+            session_key_loader=lambda: secret_key,
+            http_get_json=fake_get,
+        )
+        with mock.patch.object(ClaudeProvider, "find_binary", return_value="/mock/claude"):
+            status = provider.probe()
+
+        self.assertTrue(status.healthy)
+        # Paid chat org tried before free chat org, then falls through to org with usable limits[].
+        self.assertEqual(
+            visited_urls,
+            [
+                "https://claude.ai/api/organizations",
+                "https://claude.ai/api/organizations/org-paid-chat/usage",
+                "https://claude.ai/api/organizations/org-free-chat/usage",
+            ],
+        )
+        self.assertEqual(len(status.windows), 2)
+        self.assertEqual(status.windows[0].name, "5h")
+        self.assertAlmostEqual(status.windows[0].remaining_pct, 85.0)
+        self.assertEqual(status.windows[1].name, "7d")
+        self.assertAlmostEqual(status.windows[1].remaining_pct, 70.0)
+
+    def test_probe_falls_back_across_multiple_session_keys_on_401(self) -> None:
+        stale_key = "sk-ant-stale-cookie"
+        valid_key = "sk-ant-valid-cookie"
+        seen_keys: list[str] = []
+
+        def fake_get(url: str, session_key: str, timeout: float):
+            seen_keys.append(session_key)
+            if session_key == stale_key:
+                return 401, "Unauthorized"
+            if url.endswith("/organizations"):
+                return 200, [{"uuid": "org-max", "capabilities": ["chat", "claude_max"]}]
+            return 200, {"five_hour": {"utilization": 25.0}}
+
+        provider = ClaudeProvider(
+            session_key_loader=lambda: [stale_key, valid_key],
+            http_get_json=fake_get,
+        )
+        with mock.patch.object(ClaudeProvider, "find_binary", return_value="/mock/claude"):
+            status = provider.probe()
+
+        self.assertTrue(status.healthy)
+        self.assertEqual(seen_keys, [stale_key, valid_key, valid_key])
+        self.assertEqual(len(status.windows), 1)
+        self.assertAlmostEqual(status.windows[0].remaining_pct, 75.0)
 
     def test_probe_auth_401_never_leaks_secret_and_build_command(self) -> None:
         secret_key = "sk-ant-do-not-leak-me"

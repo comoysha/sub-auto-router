@@ -30,10 +30,11 @@ USAGES_ENDPOINT = "https://www.kimi.com/apiv2/kimi.gateway.billing.v1.BillingSer
 SUBSCRIPTION_ENDPOINT = (
     "https://www.kimi.com/apiv2/kimi.gateway.order.v1.SubscriptionService/GetSubscription"
 )
+REFRESH_ENDPOINT = "https://auth.kimi.com/api/account.gateway.v1.AuthService/RefreshToken"
 ENV_KIMI_CONFIG = "KIMI_DESKTOP_CONFIG"
 FIVE_HOUR_MINUTES = 300
 DEFAULT_CYCLE_SECONDS = 30 * 86400
-TOKEN_EXPIRY_MARGIN_SECONDS = 30
+TOKEN_EXPIRY_MARGIN_SECONDS = 60
 
 USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -43,15 +44,77 @@ USER_AGENT = (
 HttpPostFn = Callable[[str, Mapping[str, Any], Mapping[str, str], float], tuple[int, Any]]
 
 
+def _iter_credential_json_files(directory: Path) -> list[Path]:
+    if not directory.is_dir():
+        return []
+    preferred = directory / "kimi-code.json"
+    found: list[Path] = []
+    if preferred.is_file():
+        found.append(preferred)
+    try:
+        for child in sorted(directory.glob("*.json")):
+            if child.is_file() and child not in found:
+                found.append(child)
+    except OSError:
+        pass
+    return found
+
+
 def _default_kimi_config_paths() -> list[Path]:
+    paths: list[Path] = []
     env_path = (os.environ.get(ENV_KIMI_CONFIG) or "").strip()
     if env_path:
-        return [Path(env_path).expanduser()]
+        paths.append(Path(env_path).expanduser())
     home = Path.home()
-    return [
-        home / "Library" / "Application Support" / "kimi-desktop" / "daimon-share" / "daimon" / "config.json",
-        home / ".config" / "kimi-desktop" / "daimon-share" / "daimon" / "config.json",
-    ]
+    paths.extend(
+        [
+            home / "Library" / "Application Support" / "kimi-desktop" / "daimon-share" / "daimon" / "config.json",
+            home / ".config" / "kimi-desktop" / "daimon-share" / "daimon" / "config.json",
+        ]
+    )
+    for cred_dir in (
+        home / ".kimi-code" / "credentials",
+        home / ".kimi" / "credentials",
+    ):
+        paths.extend(_iter_credential_json_files(cred_dir))
+    return list(dict.fromkeys(paths))
+
+
+def _is_token_fresh(token: str | None, now: float) -> bool:
+    if not token:
+        return False
+    exp = _jwt_expiration(token)
+    return exp is None or exp > now + TOKEN_EXPIRY_MARGIN_SECONDS
+
+
+def _extract_kimi_file_credentials(data: Mapping[str, Any]) -> tuple[list[str], list[str]]:
+    """Extract (access_tokens, non_rotating_web_refresh_tokens) from a Kimi JSON file.
+
+    Only extracts ``credentials.kimiWeb.refreshToken`` (verified non-rotating on
+    Kimi Web). Never extracts CLI OAuth ``refresh_token`` fields.
+    """
+    access_tokens: list[str] = []
+    web_refresh_tokens: list[str] = []
+
+    credentials = data.get("credentials")
+    if isinstance(credentials, Mapping):
+        kimi_web = credentials.get("kimiWeb")
+        if isinstance(kimi_web, Mapping):
+            web_access = kimi_web.get("accessToken")
+            if isinstance(web_access, str) and web_access.strip():
+                access_tokens.append(web_access.strip())
+            web_refresh = kimi_web.get("refreshToken")
+            if isinstance(web_refresh, str) and web_refresh.strip():
+                web_refresh_tokens.append(web_refresh.strip())
+
+    for key in ("access_token", "accessToken"):
+        raw = data.get(key)
+        if isinstance(raw, str) and raw.strip():
+            tok = raw.strip()
+            if tok not in access_tokens:
+                access_tokens.append(tok)
+
+    return access_tokens, web_refresh_tokens
 
 
 def _jwt_expiration(token: str) -> float | None:
@@ -210,8 +273,11 @@ def parse_kimi_windows(
 class KimiProvider(BaseProvider):
     """Read-only adapter for Kimi Code CLI.
 
-    Strictly read-only: reads only the existing local accessToken without ever
-    consuming refreshToken, writing to desktop config files, or logging tokens.
+    Strictly read-only on disk: never writes to desktop/CLI config files, never
+    consumes rotating OAuth ``refresh_token`` files, and never logs tokens.
+    When all local 15-minute access tokens have expired, optionally exchanges
+    Kimi Desktop's non-rotating ``kimiWeb.refreshToken`` in memory only
+    (discarding any returned refresh token).
     """
 
     name = "kimi"
@@ -225,40 +291,154 @@ class KimiProvider(BaseProvider):
         self,
         *,
         config_path: str | Path | None = None,
+        config_paths: Sequence[str | Path] | None = None,
         http_post: HttpPostFn | None = None,
         now_fn: Callable[[], float] | None = None,
+        allow_non_rotating_refresh: bool = True,
     ) -> None:
         self._config_path = Path(config_path).expanduser() if config_path is not None else None
+        self._config_paths = (
+            [Path(p).expanduser() for p in config_paths] if config_paths is not None else None
+        )
         self._http_post = http_post or _default_http_post
         self._now_fn = now_fn or time.time
+        self._allow_non_rotating_refresh = allow_non_rotating_refresh
+        self._minted_token: str | None = None
 
-    def _read_access_token(self) -> tuple[str | None, str | None]:
-        """Read accessToken from local Kimi desktop config without using refreshToken.
+    def _resolve_candidate_paths(self) -> list[Path]:
+        if self._config_paths is not None:
+            return list(self._config_paths)
+        if self._config_path is not None:
+            return [self._config_path]
+        return _default_kimi_config_paths()
 
-        Returns (token, error_message).
+    def _collect_local_credentials(self) -> tuple[list[str], list[str], bool, str | None]:
+        """Collect fresh access tokens and non-rotating web refresh tokens across local paths.
+
+        Returns (fresh_access_tokens, web_refresh_tokens, had_expired_access, load_error).
         """
-        candidates = [self._config_path] if self._config_path is not None else _default_kimi_config_paths()
-        existing = next((path for path in candidates if path.is_file()), None)
-        if existing is None:
-            return None, "Kimi local login config not found"
+        candidates = self._resolve_candidate_paths()
+        existing_files = [path for path in candidates if path.is_file()]
+        if not existing_files:
+            return [], [], False, "Kimi local login config not found"
+
+        now = self._now_fn()
+        fresh_ranked: list[tuple[int, float, int, str]] = []
+        seen_access: set[str] = set()
+        web_refresh_tokens: list[str] = []
+        had_expired = False
+        parsed_any = False
+
+        # Prefer any still-fresh in-memory minted token if valid.
+        if self._minted_token and _is_token_fresh(self._minted_token, now):
+            exp = _jwt_expiration(self._minted_token)
+            seen_access.add(self._minted_token)
+            fresh_ranked.append((0, -(exp or 0.0) if exp is not None else 0.0, -1, self._minted_token))
+
+        idx_counter = 0
+        for path in existing_files:
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if not isinstance(data, Mapping):
+                continue
+            parsed_any = True
+            access_list, refresh_list = _extract_kimi_file_credentials(data)
+            for tok in access_list:
+                if tok in seen_access:
+                    continue
+                seen_access.add(tok)
+                exp = _jwt_expiration(tok)
+                if exp is not None and exp <= now + TOKEN_EXPIRY_MARGIN_SECONDS:
+                    had_expired = True
+                    continue
+                if exp is not None:
+                    fresh_ranked.append((0, -exp, idx_counter, tok))
+                else:
+                    fresh_ranked.append((0, 0.0, idx_counter, tok))
+                idx_counter += 1
+            for rtok in refresh_list:
+                if rtok not in web_refresh_tokens:
+                    web_refresh_tokens.append(rtok)
+
+        if not parsed_any:
+            return [], [], False, "Failed to read Kimi local login config"
+
+        fresh_ranked.sort(key=lambda item: (item[0], item[1], item[2]))
+        fresh_tokens = [tok for _, _, _, tok in fresh_ranked]
+        if not fresh_tokens and not web_refresh_tokens and not had_expired:
+            return [], [], False, "Kimi access token not found in local login config"
+        return fresh_tokens, web_refresh_tokens, had_expired, None
+
+    def _mint_web_access_token(self, refresh_token: str, timeout: float) -> tuple[str | None, str | None, bool]:
+        """Exchange Kimi Desktop's non-rotating kimiWeb refreshToken for an in-memory accessToken.
+
+        Returns (access_token, error_message, is_auth_error). Never writes disk and
+        discards any returned refreshToken.
+        """
+        headers = {
+            "Content-Type": "application/json",
+            "X-Msh-Platform": "web",
+            "User-Agent": USER_AGENT,
+        }
+        status_code, body = self._http_post(
+            REFRESH_ENDPOINT,
+            {"refreshToken": refresh_token},
+            headers,
+            timeout,
+        )
+        if status_code in (400, 401, 403):
+            return None, f"Kimi authentication failed during token refresh (HTTP {status_code})", True
+        if status_code == 200 and isinstance(body, Mapping):
+            tok = body.get("accessToken")
+            if isinstance(tok, str) and tok.strip():
+                return tok.strip(), None, False
+        return None, f"Kimi token refresh request failed (HTTP {status_code})", False
+
+    def _fetch_windows_with_token(
+        self,
+        token: str,
+        timeout: float,
+    ) -> tuple[list[QuotaWindow] | None, int, str | None]:
+        """Query Kimi billing/subscription endpoints with one bearer token.
+
+        Returns (windows_or_none, status_code, error_message).
+        """
+        headers = {
+            "Content-Type": "application/json",
+            "X-Msh-Platform": "web",
+            "User-Agent": USER_AGENT,
+            "Authorization": f"Bearer {token}",
+        }
+        status_code, usages_data = self._http_post(
+            USAGES_ENDPOINT,
+            {"scope": ["FEATURE_CODING"]},
+            headers,
+            timeout,
+        )
+        if status_code in (401, 403):
+            return None, status_code, f"Kimi authentication failed (HTTP {status_code})"
+        if status_code != 200 or not isinstance(usages_data, Mapping):
+            return None, status_code, f"Kimi usage request failed (HTTP {status_code})"
+
+        sub_data: Any = None
         try:
-            data = json.loads(existing.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return None, "Failed to read Kimi local login config"
-        if not isinstance(data, Mapping):
-            return None, "Invalid Kimi local login config format"
+            sub_code, sub_payload = self._http_post(
+                SUBSCRIPTION_ENDPOINT,
+                {},
+                headers,
+                timeout,
+            )
+            if sub_code == 200 and isinstance(sub_payload, Mapping):
+                sub_data = sub_payload
+        except Exception:
+            sub_data = None
 
-        credentials = data.get("credentials")
-        kimi_web = credentials.get("kimiWeb") if isinstance(credentials, Mapping) else None
-        token = kimi_web.get("accessToken") if isinstance(kimi_web, Mapping) else None
-        if not isinstance(token, str) or not token.strip():
-            return None, "Kimi access token not found in local login config"
-
-        token = token.strip()
-        exp = _jwt_expiration(token)
-        if exp is not None and exp <= self._now_fn() + TOKEN_EXPIRY_MARGIN_SECONDS:
-            return None, "Kimi access token expired; open Kimi app to refresh"
-        return token, None
+        windows = parse_kimi_windows(usages_data, sub_data)
+        if not windows:
+            return None, 200, "No usable quota windows returned by Kimi API"
+        return windows, 200, None
 
     def probe(
         self,
@@ -279,84 +459,108 @@ class KimiProvider(BaseProvider):
                     checked_at=checked_at,
                 )
 
-            token, token_error = self._read_access_token()
-            if not token:
+            fresh_tokens, web_refresh_tokens, had_expired, load_error = self._collect_local_credentials()
+            if load_error:
                 return ProviderStatus(
                     provider=self.name,
                     installed=True,
                     authenticated=False,
                     healthy=False,
                     windows=[],
-                    error=token_error or "Kimi credentials unavailable",
+                    error=load_error,
                     checked_at=checked_at,
                 )
 
-            headers = {
-                "Content-Type": "application/json",
-                "X-Msh-Platform": "web",
-                "User-Agent": USER_AGENT,
-                "Authorization": f"Bearer {token}",
-            }
+            last_auth_error: str | None = None
+            last_transient_error: str | None = None
 
-            status_code, usages_data = self._http_post(
-                USAGES_ENDPOINT,
-                {"scope": ["FEATURE_CODING"]},
-                headers,
-                float(timeout),
-            )
-            if status_code in (401, 403):
+            for token in fresh_tokens:
+                windows, status_code, err = self._fetch_windows_with_token(token, float(timeout))
+                if windows is not None:
+                    return ProviderStatus(
+                        provider=self.name,
+                        installed=True,
+                        authenticated=True,
+                        healthy=True,
+                        windows=windows,
+                        error=None,
+                        checked_at=checked_at,
+                    )
+                if status_code in (401, 403):
+                    if token == self._minted_token:
+                        self._minted_token = None
+                    last_auth_error = err
+                    continue
+                last_transient_error = err
+                break
+
+            if last_transient_error is None and self._allow_non_rotating_refresh and web_refresh_tokens:
+                for refresh_token in web_refresh_tokens:
+                    minted, mint_err, is_auth_err = self._mint_web_access_token(
+                        refresh_token, float(timeout)
+                    )
+                    if not minted:
+                        if is_auth_err:
+                            last_auth_error = mint_err
+                        else:
+                            last_transient_error = mint_err
+                        continue
+                    self._minted_token = minted
+                    windows, status_code, err = self._fetch_windows_with_token(minted, float(timeout))
+                    if windows is not None:
+                        return ProviderStatus(
+                            provider=self.name,
+                            installed=True,
+                            authenticated=True,
+                            healthy=True,
+                            windows=windows,
+                            error=None,
+                            checked_at=checked_at,
+                        )
+                    if status_code in (401, 403):
+                        self._minted_token = None
+                        last_auth_error = err
+                        continue
+                    last_transient_error = err
+                    break
+
+            if last_transient_error is not None:
+                return ProviderStatus(
+                    provider=self.name,
+                    installed=True,
+                    authenticated=True,
+                    healthy=False,
+                    windows=[],
+                    error=last_transient_error,
+                    checked_at=checked_at,
+                )
+            if last_auth_error is not None:
                 return ProviderStatus(
                     provider=self.name,
                     installed=True,
                     authenticated=False,
                     healthy=False,
                     windows=[],
-                    error=f"Kimi authentication failed (HTTP {status_code})",
+                    error=last_auth_error,
                     checked_at=checked_at,
                 )
-            if status_code != 200 or not isinstance(usages_data, Mapping):
+            if had_expired:
                 return ProviderStatus(
                     provider=self.name,
                     installed=True,
-                    authenticated=True,
+                    authenticated=False,
                     healthy=False,
                     windows=[],
-                    error=f"Kimi usage request failed (HTTP {status_code})",
+                    error="Kimi access token expired; open Kimi app to refresh",
                     checked_at=checked_at,
                 )
-
-            sub_data: Any = None
-            try:
-                sub_code, sub_payload = self._http_post(
-                    SUBSCRIPTION_ENDPOINT,
-                    {},
-                    headers,
-                    float(timeout),
-                )
-                if sub_code == 200 and isinstance(sub_payload, Mapping):
-                    sub_data = sub_payload
-            except Exception:
-                sub_data = None
-
-            windows = parse_kimi_windows(usages_data, sub_data)
-            if not windows:
-                return ProviderStatus(
-                    provider=self.name,
-                    installed=True,
-                    authenticated=True,
-                    healthy=False,
-                    windows=[],
-                    error="No usable quota windows returned by Kimi API",
-                    checked_at=checked_at,
-                )
-
             return ProviderStatus(
                 provider=self.name,
                 installed=True,
-                authenticated=True,
-                healthy=True,
-                windows=windows,
-                error=None,
+                authenticated=False,
+                healthy=False,
+                windows=[],
+                error="Kimi credentials unavailable",
                 checked_at=checked_at,
             )
         except Exception as exc:
