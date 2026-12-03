@@ -255,6 +255,27 @@ class CodexProviderTests(unittest.TestCase):
             self.assertEqual(status.windows[1].window_seconds, 604800)
             self.assertEqual(status.windows[1].resets_at, "2026-06-08T00:00:00Z")
 
+    def test_probe_prefers_live_app_server_rate_limits_over_session_log(self) -> None:
+        def fake_app_server(binary: str, timeout: float):
+            self.assertEqual(binary, "/mock/codex")
+            return {
+                "primary": {
+                    "usedPercent": 5,
+                    "windowDurationMins": 43200,
+                    "resetsAt": 1798723290,
+                }
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            provider = CodexProvider(codex_home=tmp, app_server_fn=fake_app_server)
+            with mock.patch.object(CodexProvider, "find_binary", return_value="/mock/codex"):
+                status = provider.probe()
+        self.assertTrue(status.healthy)
+        self.assertEqual(len(status.windows), 1)
+        self.assertEqual(status.windows[0].name, "30d")
+        self.assertAlmostEqual(status.windows[0].remaining_pct, 95.0)
+        self.assertEqual(status.windows[0].window_seconds, 43200 * 60)
+
     def test_probe_missing_binary_and_unauthenticated_fallback(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -722,6 +743,34 @@ class GrokProviderTests(unittest.TestCase):
         self.assertTrue(provider.is_rate_limit_error(1, "", "HTTP 429 Too Many Requests"))
         self.assertFalse(provider.is_rate_limit_error(2, "", "invalid CLI flag"))
 
+    def test_probe_retries_once_on_transient_network_error(self) -> None:
+        calls = {"n": 0}
+        with tempfile.TemporaryDirectory() as tmp:
+            auth_file = Path(tmp) / "auth.json"
+            auth_file.write_text(
+                json.dumps({"cursor::session": {"key": "header.payload.sig"}}),
+                encoding="utf-8",
+            )
+
+            def flaky_post(url: str, token: str, timeout: float):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    raise TimeoutError("transient EOF")
+                if url.endswith("GetCurrentPeriodUsage"):
+                    return {"planUsage": {"totalPercentUsed": 40.0}}
+                return {}
+
+            provider = GrokProvider(
+                auth_path=auth_file,
+                state_db_path=Path(tmp) / "missing.vscdb",
+                post_fn=flaky_post,
+            )
+            with mock.patch.object(GrokProvider, "find_binary", return_value="/mock/grok"):
+                status = provider.probe()
+        self.assertTrue(status.healthy)
+        self.assertAlmostEqual(status.windows[0].remaining_pct, 60.0)
+        self.assertGreaterEqual(calls["n"], 2)
+
 
 class AntigravityProviderTests(unittest.TestCase):
     def test_probe_parses_usage_json_and_ignores_epoch_and_disabled(self) -> None:
@@ -811,6 +860,38 @@ class AntigravityProviderTests(unittest.TestCase):
             provider.build_command(candidate, ["-p", "hi"]),
             ["agy", "--model", "gemini-2.5-pro", "--effort", "high", "--sandbox", "-p", "hi"],
         )
+
+    def test_probe_retries_on_transient_eof_and_succeeds(self) -> None:
+        attempts = {"n": 0}
+        good_report = {
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "buckets": [
+                                {"window": "5h", "remaining_fraction": 0.7, "reset_time": "2026-12-03T15:00:00Z"}
+                            ],
+                        }
+                    ]
+                },
+            },
+        }
+
+        def flaky_runner(cmd: list[str], timeout: float):
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="Get userinfo: EOF")
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(good_report), stderr="")
+
+        provider = AntigravityProvider(command_runner=flaky_runner, attempts=2)
+        with mock.patch.object(AntigravityProvider, "find_binary", return_value="/mock/agy"):
+            status = provider.probe(timeout=15)
+        self.assertTrue(status.healthy)
+        self.assertEqual(attempts["n"], 2)
+        self.assertAlmostEqual(status.windows[0].remaining_pct, 70.0)
 
 
 class ClaudeProviderTests(unittest.TestCase):

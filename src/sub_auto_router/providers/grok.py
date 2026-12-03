@@ -406,46 +406,57 @@ class GrokProvider(BaseProvider):
                 )
 
             last_auth_code: int | None = None
+            last_transient_error: ProviderStatus | None = None
             for token in tokens:
-                try:
-                    period = self._post_fn(f"{API_BASE}/GetCurrentPeriodUsage", token, timeout)
+                for attempt in range(2):
                     try:
-                        plan = self._post_fn(f"{API_BASE}/GetPlanInfo", token, timeout)
-                    except Exception:
-                        plan = {}
-                    windows = parse_grok_usage(period, plan)
-                    return ProviderStatus(
-                        provider=self.name,
-                        installed=True,
-                        authenticated=True,
-                        healthy=True,
-                        windows=windows,
-                        error=None,
-                        checked_at=checked_at,
-                    )
-                except urllib.error.HTTPError as exc:
-                    if exc.code in (401, 403):
-                        last_auth_code = int(exc.code)
-                        continue
-                    return ProviderStatus(
-                        provider=self.name,
-                        installed=True,
-                        authenticated=True,
-                        healthy=False,
-                        windows=[],
-                        error=f"Grok usage API error (HTTP {exc.code})",
-                        checked_at=checked_at,
-                    )
-                except Exception as exc:
-                    return ProviderStatus(
-                        provider=self.name,
-                        installed=True,
-                        authenticated=True,
-                        healthy=False,
-                        windows=[],
-                        error=f"Grok usage probe failed: {type(exc).__name__}",
-                        checked_at=checked_at,
-                    )
+                        period = self._post_fn(f"{API_BASE}/GetCurrentPeriodUsage", token, timeout)
+                        try:
+                            plan = self._post_fn(f"{API_BASE}/GetPlanInfo", token, timeout)
+                        except Exception:
+                            plan = {}
+                        windows = parse_grok_usage(period, plan)
+                        return ProviderStatus(
+                            provider=self.name,
+                            installed=True,
+                            authenticated=True,
+                            healthy=True,
+                            windows=windows,
+                            error=None,
+                            checked_at=checked_at,
+                        )
+                    except urllib.error.HTTPError as exc:
+                        if exc.code in (401, 403):
+                            last_auth_code = int(exc.code)
+                            break
+                        last_transient_error = ProviderStatus(
+                            provider=self.name,
+                            installed=True,
+                            authenticated=True,
+                            healthy=False,
+                            windows=[],
+                            error=f"Grok usage API error (HTTP {exc.code})",
+                            checked_at=checked_at,
+                        )
+                        if attempt == 0 and exc.code in (408, 429, 500, 502, 503, 504):
+                            continue
+                        return last_transient_error
+                    except Exception as exc:
+                        last_transient_error = ProviderStatus(
+                            provider=self.name,
+                            installed=True,
+                            authenticated=True,
+                            healthy=False,
+                            windows=[],
+                            error=f"Grok usage probe failed: {type(exc).__name__}",
+                            checked_at=checked_at,
+                        )
+                        if attempt == 0:
+                            continue
+                        return last_transient_error
+
+            if last_transient_error is not None and last_auth_code is None:
+                return last_transient_error
 
             return ProviderStatus(
                 provider=self.name,

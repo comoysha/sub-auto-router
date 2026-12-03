@@ -4,6 +4,7 @@ import json
 import os
 import re
 import subprocess
+from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 from sub_auto_router.models import (
@@ -39,6 +40,7 @@ CommandRunner = Callable[[list[str], float], subprocess.CompletedProcess[str]]
 def _default_command_runner(cmd: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         cmd,
+        cwd=Path.home(),
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
@@ -117,13 +119,19 @@ class AntigravityProvider(BaseProvider):
     name = "antigravity"
     default_binary = "agy"
 
-    def __init__(self, *, command_runner: CommandRunner | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        command_runner: CommandRunner | None = None,
+        attempts: int = 2,
+    ) -> None:
         self._command_runner = command_runner or _default_command_runner
+        self._attempts = max(1, int(attempts))
 
     def probe(
         self,
         config: ProviderConfig | RouterConfig | None = None,
-        timeout: float = 10,
+        timeout: float = 45,
     ) -> ProviderStatus:
         checked_at = format_utc(utc_now())
         try:
@@ -153,66 +161,84 @@ class AntigravityProvider(BaseProvider):
                 "--settings",
                 '{"disableSlashCommands":false}',
             ]
-            try:
-                proc = self._command_runner(cmd, float(timeout) + 5.0)
-            except subprocess.TimeoutExpired:
+            last_failure: ProviderStatus | None = None
+            for _ in range(self._attempts):
+                try:
+                    proc = self._command_runner(cmd, float(timeout) + 5.0)
+                except subprocess.TimeoutExpired:
+                    last_failure = ProviderStatus(
+                        provider=self.name,
+                        installed=True,
+                        authenticated=True,
+                        healthy=False,
+                        windows=[],
+                        error="Antigravity /usage probe timed out",
+                        checked_at=checked_at,
+                    )
+                    continue
+
+                combined_err = f"{proc.stdout or ''}\n{proc.stderr or ''}"
+                if proc.returncode != 0:
+                    unauth = any(p.search(combined_err) for p in _UNAUTH_PATTERNS)
+                    detail = (proc.stderr or proc.stdout or "").strip().splitlines()
+                    summary = detail[0][:160] if detail else f"exit code {proc.returncode}"
+                    last_failure = ProviderStatus(
+                        provider=self.name,
+                        installed=True,
+                        authenticated=not unauth,
+                        healthy=False,
+                        windows=[],
+                        error=f"Antigravity /usage failed: {summary}",
+                        checked_at=checked_at,
+                    )
+                    if unauth:
+                        return last_failure
+                    continue
+
+                try:
+                    report = json.loads(proc.stdout)
+                except json.JSONDecodeError:
+                    last_failure = ProviderStatus(
+                        provider=self.name,
+                        installed=True,
+                        authenticated=True,
+                        healthy=False,
+                        windows=[],
+                        error="Invalid JSON output from Antigravity /usage",
+                        checked_at=checked_at,
+                    )
+                    continue
+
+                windows = parse_antigravity_usage_report(report)
+                if not windows:
+                    last_failure = ProviderStatus(
+                        provider=self.name,
+                        installed=True,
+                        authenticated=True,
+                        healthy=False,
+                        windows=[],
+                        error="No usable quota windows in Antigravity /usage output",
+                        checked_at=checked_at,
+                    )
+                    continue
+
                 return ProviderStatus(
                     provider=self.name,
                     installed=True,
                     authenticated=True,
-                    healthy=False,
-                    windows=[],
-                    error="Antigravity /usage probe timed out",
+                    healthy=True,
+                    windows=windows,
+                    error=None,
                     checked_at=checked_at,
                 )
 
-            combined_err = f"{proc.stdout or ''}\n{proc.stderr or ''}"
-            if proc.returncode != 0:
-                unauth = any(p.search(combined_err) for p in _UNAUTH_PATTERNS)
-                detail = (proc.stderr or proc.stdout or "").strip().splitlines()
-                summary = detail[0][:160] if detail else f"exit code {proc.returncode}"
-                return ProviderStatus(
-                    provider=self.name,
-                    installed=True,
-                    authenticated=not unauth,
-                    healthy=False,
-                    windows=[],
-                    error=f"Antigravity /usage failed: {summary}",
-                    checked_at=checked_at,
-                )
-
-            try:
-                report = json.loads(proc.stdout)
-            except json.JSONDecodeError:
-                return ProviderStatus(
-                    provider=self.name,
-                    installed=True,
-                    authenticated=True,
-                    healthy=False,
-                    windows=[],
-                    error="Invalid JSON output from Antigravity /usage",
-                    checked_at=checked_at,
-                )
-
-            windows = parse_antigravity_usage_report(report)
-            if not windows:
-                return ProviderStatus(
-                    provider=self.name,
-                    installed=True,
-                    authenticated=True,
-                    healthy=False,
-                    windows=[],
-                    error="No usable quota windows in Antigravity /usage output",
-                    checked_at=checked_at,
-                )
-
-            return ProviderStatus(
+            return last_failure or ProviderStatus(
                 provider=self.name,
                 installed=True,
                 authenticated=True,
-                healthy=True,
-                windows=windows,
-                error=None,
+                healthy=False,
+                windows=[],
+                error="No usable quota windows in Antigravity /usage output",
                 checked_at=checked_at,
             )
         except Exception as exc:

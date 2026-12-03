@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from typing import Mapping, Sequence
 
@@ -46,7 +47,7 @@ def probe_all(
     refresh: bool = False,
     provider_names: Sequence[str] | None = None,
     *,
-    timeout: float = 10.0,
+    timeout: float = 30.0,
     now: datetime | None = None,
     providers: Mapping[str, BaseProvider] | None = None,
 ) -> dict[str, ProviderStatus]:
@@ -75,7 +76,8 @@ def probe_all(
         state_store.get_active_cooldowns(now=current) if state_store is not None else {}
     )
 
-    results: dict[str, ProviderStatus] = {}
+    resolved: dict[str, ProviderStatus] = {}
+    to_probe: list[tuple[str, BaseProvider]] = []
     for name in targets:
         provider = registry.get(name)
         if provider is None:
@@ -88,7 +90,7 @@ def probe_all(
                 error=f"Unknown provider: {name}",
                 checked_at=format_utc(current),
             )
-            results[name] = apply_cooldown_overlay(status, active_cooldowns.get(name))
+            resolved[name] = apply_cooldown_overlay(status, active_cooldowns.get(name))
             continue
 
         cached: ProviderStatus | None = None
@@ -96,9 +98,13 @@ def probe_all(
             cached = state_store.get_cached_status(name, ttl_seconds, now=current)
 
         if cached is not None:
-            results[name] = apply_cooldown_overlay(cached, active_cooldowns.get(name))
+            resolved[name] = apply_cooldown_overlay(cached, active_cooldowns.get(name))
             continue
 
+        to_probe.append((name, provider))
+
+    def _run_one(item: tuple[str, BaseProvider]) -> tuple[str, ProviderStatus]:
+        name, provider = item
         provider_cfg = config.providers.get(name)
         try:
             probed = provider.probe(provider_cfg, timeout=timeout)
@@ -116,17 +122,24 @@ def probe_all(
                 error=f"{type(exc).__name__}: {exc}",
                 checked_at=format_utc(current),
             )
-
         if not probed.checked_at:
             probed.checked_at = format_utc(current)
+        return name, clone_status_without_cooldown(probed)
 
-        clean_status = clone_status_without_cooldown(probed)
+    if len(to_probe) == 1:
+        probed_items = [_run_one(to_probe[0])]
+    elif len(to_probe) > 1:
+        with ThreadPoolExecutor(max_workers=len(to_probe)) as pool:
+            probed_items = list(pool.map(_run_one, to_probe))
+    else:
+        probed_items = []
+
+    for name, clean_status in probed_items:
         if state_store is not None:
             state_store.save_status(clean_status)
+        resolved[name] = apply_cooldown_overlay(clean_status, active_cooldowns.get(name))
 
-        results[name] = apply_cooldown_overlay(clean_status, active_cooldowns.get(name))
-
-    return results
+    return {name: resolved[name] for name in targets}
 
 
 __all__ = [

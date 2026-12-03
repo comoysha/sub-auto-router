@@ -3,8 +3,11 @@ from __future__ import annotations
 import json
 import os
 import re
+import selectors
+import subprocess
+import time
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from sub_auto_router.models import (
     Candidate,
@@ -35,7 +38,111 @@ def _window_name_and_seconds(
         return "5h", 300 * 60
     if window_minutes == 10080:
         return "7d", 10080 * 60
+    if window_minutes >= 1440 and window_minutes % 1440 == 0:
+        return f"{window_minutes // 1440}d", window_minutes * 60
+    if window_minutes >= 60 and window_minutes % 60 == 0:
+        return f"{window_minutes // 60}h", window_minutes * 60
     return f"{window_minutes}m", window_minutes * 60
+
+
+AppServerFn = Callable[[str, float], Mapping[str, Any] | None]
+
+
+def _read_rpc_response(
+    proc: subprocess.Popen[str],
+    wanted_id: int,
+    timeout: float,
+) -> Mapping[str, Any]:
+    if proc.stdout is None:
+        raise RuntimeError("Codex app-server stdout unavailable")
+    selector = selectors.DefaultSelector()
+    try:
+        selector.register(proc.stdout, selectors.EVENT_READ)
+        deadline = time.monotonic() + max(0.5, timeout)
+        while time.monotonic() < deadline:
+            ready = selector.select(max(0.0, deadline - time.monotonic()))
+            if not ready:
+                break
+            line = proc.stdout.readline()
+            if not line:
+                break
+            try:
+                msg = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(msg, Mapping) and msg.get("id") == wanted_id:
+                return msg
+    finally:
+        selector.close()
+    raise TimeoutError("Codex app-server timed out")
+
+
+def _query_codex_app_server(binary_path: str, timeout: float = 8.0) -> Mapping[str, Any] | None:
+    """Query official `codex app-server --stdio` for live account rate limits (READ ONLY)."""
+    rpc_timeout = min(max(2.0, float(timeout)), 10.0)
+    proc = subprocess.Popen(
+        [binary_path, "app-server", "--stdio"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        bufsize=1,
+    )
+    try:
+        assert proc.stdin is not None
+        init = {
+            "method": "initialize",
+            "id": 1,
+            "params": {
+                "clientInfo": {
+                    "name": "sub-auto-router",
+                    "title": "Sub Auto Router",
+                    "version": "0.1.0",
+                },
+                "capabilities": {},
+            },
+        }
+        proc.stdin.write(json.dumps(init) + "\n")
+        proc.stdin.flush()
+        init_resp = _read_rpc_response(proc, 1, rpc_timeout)
+        if init_resp.get("error"):
+            return None
+
+        proc.stdin.write(json.dumps({"method": "initialized", "params": {}}) + "\n")
+        proc.stdin.write(
+            json.dumps({"method": "account/rateLimits/read", "id": 2, "params": {}}) + "\n"
+        )
+        proc.stdin.flush()
+        resp = _read_rpc_response(proc, 2, rpc_timeout)
+        result = resp.get("result")
+        if not isinstance(result, Mapping):
+            return None
+
+        bucket = result.get("rateLimits")
+        if not isinstance(bucket, Mapping):
+            buckets = result.get("rateLimitsByLimitId")
+            if isinstance(buckets, Mapping):
+                bucket = next(
+                    (
+                        b
+                        for b in buckets.values()
+                        if isinstance(b, Mapping)
+                        and isinstance(b.get("secondary"), Mapping)
+                        and b["secondary"].get("windowDurationMins") == 10080
+                    ),
+                    None,
+                )
+                bucket = bucket or next(
+                    (b for b in buckets.values() if isinstance(b, Mapping)),
+                    None,
+                )
+        return bucket if isinstance(bucket, Mapping) else None
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
 
 
 def _parse_rate_limits(limits: Mapping[str, Any]) -> list[QuotaWindow]:
@@ -106,9 +213,11 @@ class CodexProvider(BaseProvider):
         *,
         codex_home: str | Path | None = None,
         max_files: int = MAX_SESSION_FILES,
+        app_server_fn: AppServerFn | None = None,
     ) -> None:
         self._codex_home = Path(codex_home).expanduser() if codex_home is not None else None
         self._max_files = max_files
+        self._app_server_fn = app_server_fn or _query_codex_app_server
 
     def _resolve_codex_home(self) -> Path:
         if self._codex_home is not None:
@@ -170,7 +279,6 @@ class CodexProvider(BaseProvider):
         config: ProviderConfig | RouterConfig | None = None,
         timeout: float = 10,
     ) -> ProviderStatus:
-        del timeout  # Local read-only file scan; no network I/O.
         checked_at = format_utc(utc_now())
         try:
             binary_path = self.find_binary(config)
@@ -184,6 +292,26 @@ class CodexProvider(BaseProvider):
                     error=f"CLI binary not found: {self.resolve_binary(config)}",
                     checked_at=checked_at,
                 )
+
+            # Prefer official live `codex app-server --stdio` API; fall back to local session JSONL.
+            live_limits: Mapping[str, Any] | None = None
+            try:
+                live_limits = self._app_server_fn(binary_path, float(timeout))
+            except Exception:
+                live_limits = None
+
+            if live_limits is not None:
+                live_windows = _parse_rate_limits(live_limits)
+                if live_windows:
+                    return ProviderStatus(
+                        provider=self.name,
+                        installed=True,
+                        authenticated=True,
+                        healthy=True,
+                        windows=live_windows,
+                        error=None,
+                        checked_at=checked_at,
+                    )
 
             codex_home = self._resolve_codex_home()
             sessions_dir = codex_home / "sessions"
