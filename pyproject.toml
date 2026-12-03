@@ -1,16 +1,19 @@
 [project]
 name = "sub-auto-router"
 version = "0.1.0"
-description = "Add your description here"
+description = "Local auto-router and quota monitor for subscription AI CLIs"
 readme = "README.md"
 authors = [
     { email = "shylockjoy@gmail.com" }
 ]
 requires-python = ">=3.12"
-dependencies = []
+dependencies = [
+    "pyyaml>=6.0",
+]
 
 [project.scripts]
-sub-auto-router = "sub_auto_router:main"
+sub-auto-router = "sub_auto_router.cli:main"
+sar = "sub_auto_router.cli:main"
 
 [build-system]
 requires = ["hatchling"]

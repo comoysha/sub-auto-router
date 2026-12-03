@@ -1,0 +1,78 @@
+# Sub Auto Router example profile configuration.
+# Copy to ~/.config/sub-auto-router/profiles.yaml or point SUB_ROUTER_CONFIG to your custom file.
+
+version: 1
+
+defaults:
+  profile: coding
+  reserve_pct: 5.0
+  probe_cache_ttl_seconds: 60
+  cooldown_seconds: 900
+
+providers:
+  codex:
+    enabled: true
+    binary: codex
+    reserve_pct: 5.0
+  claude:
+    enabled: true
+    binary: claude
+    reserve_pct: 5.0
+  kimi:
+    enabled: true
+    binary: kimi
+    reserve_pct: 5.0
+  grok:
+    enabled: true
+    binary: grok
+    reserve_pct: 5.0
+  antigravity:
+    enabled: true
+    binary: agy
+    reserve_pct: 5.0
+
+profiles:
+  coding:
+    strategy: fallback
+    description: Ordered fallback for everyday coding and debugging tasks.
+    candidates:
+      - provider: codex
+        model: gpt-5.4
+        reasoning_effort: high
+      - provider: claude
+        model: claude-sonnet-4-6
+        reasoning_effort: high
+        extra_args: []
+      - provider: antigravity
+        model: gemini-2.5-pro
+        reasoning_effort: medium
+      - provider: kimi
+        model: kimi-for-coding
+      - provider: grok
+        model: grok-code-fast-1
+
+  burn-quota:
+    strategy: burn-first
+    description: Prefer subscriptions with higher remaining quota and shorter time until reset.
+    candidates:
+      - provider: codex
+        model: gpt-5.4
+        reasoning_effort: xhigh
+      - provider: claude
+        model: claude-opus-4-6
+        reasoning_effort: high
+      - provider: kimi
+        model: kimi-for-coding
+        reasoning_effort: low
+      - provider: grok
+        model: grok-code-fast-1
+      - provider: antigravity
+        model: gemini-2.5-pro
+        extra_args:
+          - "--sandbox"
+
+alerts:
+  feishu_enabled: false
+  warn_remaining_pct: 15.0
+  notify_on_failover: true
+  dedup_seconds: 1800
