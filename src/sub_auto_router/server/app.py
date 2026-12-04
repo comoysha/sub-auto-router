@@ -18,7 +18,7 @@ from sub_auto_router.config import (
     save_config,
     validate_config,
 )
-from sub_auto_router.dispatch import orca_parameters
+from sub_auto_router.dispatch import ORCA_AGENTS, orca_parameters
 from sub_auto_router.feedback import report_outcome
 from sub_auto_router.models import (
     ProfileConfig,
@@ -277,6 +277,7 @@ class RouterRequestHandler(BaseHTTPRequestHandler):
                 "profile": (query.get("profile") or [""])[0],
                 "refresh": _parse_bool_param(query, "refresh"),
                 "exclude_provider": (query.get("exclude_provider") or [""])[0],
+                "execution": (query.get("execution") or [""])[0],
             })
             return
         if path == "/api/events":
@@ -484,7 +485,11 @@ class RouterRequestHandler(BaseHTTPRequestHandler):
         profile = options.get("profile", "")
         exclude = options.get("exclude_provider", "")
         refresh = options.get("refresh", False)
-        if not isinstance(profile, str) or not isinstance(exclude, str) or not isinstance(refresh, bool):
+        transport = options.get("execution", "")
+        if (
+            not isinstance(profile, str) or not isinstance(exclude, str)
+            or not isinstance(refresh, bool) or transport not in ("", "orca")
+        ):
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_pick_options"})
             return
         ctx = self.server.context
@@ -508,10 +513,13 @@ class RouterRequestHandler(BaseHTTPRequestHandler):
             return
         names = list(dict.fromkeys(
             candidate.provider for candidate in config.profiles[profile_param].candidates
-            if candidate.provider != exclude
+            if candidate.provider != exclude and (transport != "orca" or candidate.provider in ORCA_AGENTS)
         ))
         statuses = ctx.collect_statuses(config, ctx.make_store(), refresh=refresh, provider_names=names)
-        decision = pick_candidate(profile_param, config, statuses, exclude_providers={exclude})
+        decision = pick_candidate(
+            profile_param, config, statuses, exclude_providers={exclude},
+            supported_providers=ORCA_AGENTS if transport == "orca" else None,
+        )
         payload = decision.to_dict()
         payload["execution"] = (
             {"orca": orca_parameters(decision.selected)} if decision.selected is not None else None

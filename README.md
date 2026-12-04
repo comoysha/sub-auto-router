@@ -177,6 +177,23 @@ curl -fsS "http://127.0.0.1:$SUB_ROUTER_PORT/api/profiles"
 
 用 `SUB_ROUTER_HOST` 更改监听地址，用 `SUB_ROUTER_SERVICE_LABEL` 区分同一台机器上的安装实例。已有同名服务或端口占用时，安装脚本会拒绝覆盖。若要为常驻进程配置令牌或飞书 Webhook，可通过 `SUB_ROUTER_SERVICE_ENV_FILE` 指向权限为 600 的本地 shell 环境文件，写入 `SUB_ROUTER_TOKEN` 与 `FEISHU_NOTIFY_WEBHOOK`。日志位于 `$SUB_ROUTER_STATE_DIR/logs/<label>/`。卸载使用 `./launchd_script/uninstall_and_stop_service.sh`。
 
+## Orca 派发
+
+运行路由器的 HTTP 服务后，用 `sar orca <profile>` 从链中选择候选并启动 Orca Agent。默认使用本机 Orca、当前工作区和 `http://127.0.0.1:8787`。路由器与 Orca CLI 分开运行。启用了 HTTP 鉴权时，通过 `SUB_ROUTER_TOKEN` 传入令牌。
+
+```bash
+uv run --locked sar orca coding --worktree current --prompt "检查最近一次提交"
+uv run --locked sar orca coding --mode worker --worktree current --stdin < brief.md
+uv run --locked sar orca coding --mode worker --environment paired-host \
+  --worktree name:project-worktree --router-url https://router.example.com --stdin < brief.md
+```
+
+- 默认调用 `orca agent launch`。`--mode worker` 调用 `orca orchestration worker-start`，新任务可从 stdin 读取完整 spec。普通 Agent 的 Orca 原生命令通过 argv 接收短 prompt。字幕等无状态任务请使用 `sar exec`。
+- 配对环境使用该执行主机自己的路由器 URL 与 Orca 工作区选择器，确保探测与执行对应同一台主机。worker 用 Orca 的 `--on` 选择执行主机，任务归属当前协调端。可用 `--orca-bin` 或 `ORCA_CLI_COMMAND` 指定 Orca CLI。
+- 派发按 `POST /api/pick` 的 `execution: "orca"` 过滤无法在 Orca 启动时指定模型的候选。本版本使用 Codex、Claude、Grok 和 Antigravity 的模型参数。Kimi 仍可由 `sar exec` 执行。
+- Orca 确认候选不可启动时，桥接写反馈并在同一链排除该供应商，最多再选一次。HTTP 报告中的额度、429 和登录失效会触发冷却。启动确认后 stdout 返回 JSON 回执，退出 0 表示 Orca 启动已确认，任务后续状态以 Orca 为准。启动结果不明确时保留回执并退出非零，操作员可据回执返回的 ID 核对。
+- 运行中若由上层确认失败，先通过 `/api/report` 反馈，再传相同链名和 `--exclude-provider <provider>` 选路。已完成失败确认的受管 worker 可再传 `--task <task-id> --retry-of <failed-dispatch-id>`，继续在原 Orca Task 上重试。
+
 ## SwiftBar 菜单栏插件安装
 
 本仓库提供极薄 SwiftBar 插件脚本 [`integrations/swiftbar/sub-auto-router.1m.sh`](integrations/swiftbar/sub-auto-router.1m.sh)，仅通过 `curl` 读取本地 `/api/status` 并用 `python3` 渲染菜单栏，不重复探测任何凭据：
