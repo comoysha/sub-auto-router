@@ -207,7 +207,10 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(code, 0)
         listed = json.loads(stdout.getvalue())
         names = {p["name"] for p in listed["profiles"]}
-        self.assertEqual(names, {"coding", "burn-quota", "high", "medium", "low"})
+        self.assertEqual(names, {
+            "coding", "burn-quota", "high", "medium", "low",
+            "reading-prep", "digest-cheap", "digest-writer",
+        })
 
         stdout = io.StringIO()
         with redirect_stdout(stdout):

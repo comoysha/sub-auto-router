@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import time
+from contextlib import nullcontext
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
@@ -135,12 +136,7 @@ def evaluate_alerts(
     if not settings["enabled"]:
         return []
 
-    now_ts = _now_timestamp(now)
     warn_pct = settings["warn_remaining_pct"]
-    dedup_seconds = settings["dedup_seconds"]
-    state_path = _resolve_alert_state_path(state_store)
-    alert_state = _load_alert_state(state_path)
-    state_changed = False
 
     candidates: List[Dict[str, Any]] = []
 
@@ -203,6 +199,23 @@ def evaluate_alerts(
                     }
                 )
 
+    return _dispatch_alerts(candidates, settings, state_store, now, notify, poster)
+
+
+def _dispatch_alerts(candidates, settings, state_store, now, notify, poster):
+    if not candidates:
+        return []
+    lock = getattr(state_store, "locked", None)
+    with lock("alerts") if lock else nullcontext():
+        return _dispatch_locked(candidates, settings, state_store, now, notify, poster)
+
+
+def _dispatch_locked(candidates, settings, state_store, now, notify, poster):
+    now_ts = _now_timestamp(now)
+    dedup_seconds = settings["dedup_seconds"]
+    state_path = _resolve_alert_state_path(state_store)
+    alert_state = _load_alert_state(state_path)
+    state_changed = False
     triggered: List[Dict[str, Any]] = []
     for alert in candidates:
         key = alert["key"]
@@ -232,6 +245,28 @@ def evaluate_alerts(
         _save_alert_state(state_path, alert_state)
 
     return triggered
+
+
+def notify_runtime_failure(profile, provider, outcome, config, state_store):
+    """Send deduplicated subscription execution alerts through the existing Feishu channel."""
+    titles = {
+        "rate_limit": "运行限流",
+        "quota_exhausted": "额度耗尽",
+        "auth_expired": "登录失效",
+    }
+    if not config.alerts.feishu_enabled or outcome not in titles:
+        return False
+    title = titles[outcome]
+    results = _dispatch_alerts(
+        [{
+            "key": f"runtime:{provider}:{outcome}",
+            "title": f"{title}：{provider}",
+            "message": f"**供应商**：{provider}\n**场景**：{profile}\n**状态**：{title}",
+            "level": "error" if outcome == "auth_expired" else "warning",
+        }],
+        _extract_alert_settings(config), state_store, None, True, None,
+    )
+    return any(item["notified"] for item in results)
 
 
 def notify_failover(

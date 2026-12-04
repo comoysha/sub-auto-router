@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import inspect
+import math
 import subprocess
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Sequence
 
+from sub_auto_router.feedback import COOLDOWN_OUTCOMES, classify_failure, report_outcome
+from sub_auto_router.headless import build_headless_command, execute_prompt
 from sub_auto_router.models import (
     ProviderStatus,
     RouteDecision,
@@ -16,8 +19,6 @@ from sub_auto_router.providers import PROVIDERS, BaseProvider, probe_all
 from sub_auto_router.providers.base import apply_cooldown_overlay
 from sub_auto_router.router import pick_candidate
 from sub_auto_router.state import StateStore
-
-DEFAULT_COOLDOWN_SECONDS = 900.0
 
 
 @dataclass
@@ -124,18 +125,6 @@ def _default_executor(command: list[str]) -> ExecutionResult:
         return ExecutionResult(returncode=126, stdout="", stderr=str(exc))
 
 
-def _resolve_cooldown_seconds(config: RouterConfig) -> float:
-    raw = config.defaults.get(
-        "default_cooldown_seconds",
-        config.defaults.get("cooldown_seconds", DEFAULT_COOLDOWN_SECONDS),
-    )
-    try:
-        value = float(raw)
-    except (TypeError, ValueError):
-        return DEFAULT_COOLDOWN_SECONDS
-    return value if value > 0 else DEFAULT_COOLDOWN_SECONDS
-
-
 def _invoke_probe_fn(
     probe_fn: ProbeFn,
     config: RouterConfig,
@@ -193,36 +182,41 @@ def run_profile(
     state_store: StateStore,
     *,
     dry_run: bool = False,
+    prompt: str | None = None,
+    timeout: float = 300,
     max_retries: int = 3,
     executor: ExecutorFn | None = None,
     probe_fn: ProbeFn | None = None,
     refresh: bool = False,
     providers: Mapping[str, BaseProvider] | None = None,
 ) -> RunResult:
-    """Route and execute a profile CLI command with automatic rate-limit failover."""
+    """Run a profile with raw CLI arguments or a one-shot prompt."""
     profile = config.profiles.get(profile_name)
     if profile is None:
         raise KeyError(f"Unknown profile: {profile_name}")
     if isinstance(max_retries, bool) or max_retries < 0:
         raise ValueError(f"max_retries must be >= 0, got {max_retries!r}")
+    if prompt is not None and (not math.isfinite(timeout) or timeout <= 0):
+        raise ValueError("timeout must be a positive number of seconds")
 
     registry = PROVIDERS if providers is None else providers
     run_cmd = executor or _default_executor
-    cooldown_seconds = _resolve_cooldown_seconds(config)
     profile_provider_names = list(dict.fromkeys(c.provider for c in profile.candidates))
 
     attempts: list[RunAttempt] = []
+    excluded: set[str] = set()
     retries_used = 0
     attempt_no = 1
 
     while True:
         should_refresh = refresh and attempt_no == 1
+        targets = [name for name in profile_provider_names if name not in excluded]
         if probe_fn is None:
             statuses: Mapping[str, ProviderStatus] = probe_all(
                 config,
                 state_store=state_store,
                 refresh=should_refresh,
-                provider_names=profile_provider_names,
+                provider_names=targets,
                 providers=registry,
             )
         else:
@@ -231,11 +225,11 @@ def run_profile(
                 config,
                 state_store,
                 refresh=should_refresh,
-                provider_names=profile_provider_names,
+                provider_names=targets,
             )
             statuses = _overlay_live_cooldowns(raw_statuses, state_store)
 
-        decision = pick_candidate(profile_name, config, statuses)
+        decision = pick_candidate(profile_name, config, statuses, exclude_providers=excluded)
 
         if decision.selected is None:
             state_store.append_event(
@@ -291,7 +285,10 @@ def run_profile(
                 error=error_msg,
             )
 
-        command = provider.build_command(selected, list(extra_args), config=config)
+        command = (
+            provider.build_command(selected, list(extra_args), config=config)
+            if prompt is None else build_headless_command(provider, selected, config)
+        )
 
         state_store.append_event(
             RouteEvent(
@@ -304,7 +301,6 @@ def run_profile(
                 details={
                     "attempt": attempt_no,
                     "dry_run": dry_run,
-                    "command": list(command),
                     "skipped": [item.to_dict() for item in decision.skipped],
                 },
             )
@@ -320,12 +316,18 @@ def run_profile(
                 attempts=attempts,
             )
 
-        exec_res = _normalize_execution_result(run_cmd(command))
-        rate_limited = provider.is_rate_limit_error(
-            exec_res.returncode,
-            exec_res.stdout,
-            exec_res.stderr,
-        )
+        if prompt is not None and executor is None:
+            exec_res = _normalize_execution_result(execute_prompt(command, selected, prompt, timeout=timeout))
+        else:
+            exec_res = _normalize_execution_result(run_cmd(command))
+        if prompt is not None and exec_res.returncode == 0 and not exec_res.stdout.strip():
+            exec_res = ExecutionResult(1, stderr="Provider returned an empty response")
+        if prompt is None:
+            rate_limited = provider.is_rate_limit_error(exec_res.returncode, exec_res.stdout, exec_res.stderr)
+            outcome = "rate_limit" if rate_limited else ("execution_error" if exec_res.returncode else "success")
+        else:
+            outcome = classify_failure(provider, exec_res.returncode, exec_res.stdout, exec_res.stderr)
+            rate_limited = outcome in {"rate_limit", "quota_exhausted"}
         attempts.append(
             RunAttempt(
                 attempt=attempt_no,
@@ -339,7 +341,15 @@ def run_profile(
             )
         )
 
-        if not rate_limited:
+        if outcome in COOLDOWN_OUTCOMES or (prompt is not None and outcome != "success"):
+            report_outcome(
+                config, state_store, profile=profile_name, provider=selected.provider,
+                model=selected.model, outcome=outcome,
+                event_kind="failover" if outcome in COOLDOWN_OUTCOMES else "execution_report",
+                details={"attempt": attempt_no, "returncode": exec_res.returncode},
+            )
+
+        if outcome not in COOLDOWN_OUTCOMES:
             return RunResult(
                 profile=profile_name,
                 decision=decision,
@@ -351,28 +361,6 @@ def run_profile(
                 stderr=exec_res.stderr,
             )
 
-        cooldown_record = state_store.set_cooldown(
-            selected.provider,
-            cooldown_seconds,
-            reason="rate_limit",
-        )
-        state_store.append_event(
-            RouteEvent(
-                timestamp=format_utc(),
-                kind="failover",
-                profile=profile_name,
-                provider=selected.provider,
-                model=selected.model,
-                reason="rate_limit",
-                details={
-                    "attempt": attempt_no,
-                    "returncode": exec_res.returncode,
-                    "cooldown_seconds": cooldown_seconds,
-                    "cooldown_until": cooldown_record["until"],
-                },
-            )
-        )
-
         if retries_used >= max_retries:
             return RunResult(
                 profile=profile_name,
@@ -383,8 +371,9 @@ def run_profile(
                 attempts=attempts,
                 stdout=exec_res.stdout,
                 stderr=exec_res.stderr,
-                error=f"Rate limit retries exhausted (max_retries={max_retries})",
+                error=f"Retries exhausted after {outcome} (max_retries={max_retries})",
             )
 
+        excluded.add(selected.provider)
         retries_used += 1
         attempt_no += 1

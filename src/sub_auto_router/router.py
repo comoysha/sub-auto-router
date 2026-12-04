@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Mapping
+from typing import Collection, Mapping
 
 from sub_auto_router.models import (
     Candidate,
@@ -26,8 +26,12 @@ def evaluate_candidate(
     config: RouterConfig,
     statuses: Mapping[str, ProviderStatus],
     now: datetime,
+    *,
+    exclude_providers: Collection[str] = (),
 ) -> SkipReason | None:
     """Return a SkipReason if candidate is hard-skipped, or None if eligible."""
+    if candidate.provider in exclude_providers:
+        return SkipReason(candidate.provider, candidate.model, "excluded_provider")
     provider_cfg = config.providers.get(candidate.provider)
     if provider_cfg is None:
         return SkipReason(
@@ -132,6 +136,8 @@ def pick_candidate(
     config: RouterConfig,
     statuses: Mapping[str, ProviderStatus],
     now: datetime | None = None,
+    *,
+    exclude_providers: Collection[str] = (),
 ) -> RouteDecision:
     """Deterministically select a candidate for the given profile."""
     profile = config.profiles.get(profile_name)
@@ -145,7 +151,7 @@ def pick_candidate(
     if strategy == "fallback":
         skipped: list[SkipReason] = []
         for candidate in profile.candidates:
-            skip = evaluate_candidate(candidate, config, statuses, current)
+            skip = evaluate_candidate(candidate, config, statuses, current, exclude_providers=exclude_providers)
             if skip is not None:
                 skipped.append(skip)
                 continue
@@ -168,7 +174,7 @@ def pick_candidate(
         skipped = []
         eligible: list[tuple[int, Candidate, float | None]] = []
         for idx, candidate in enumerate(profile.candidates):
-            skip = evaluate_candidate(candidate, config, statuses, current)
+            skip = evaluate_candidate(candidate, config, statuses, current, exclude_providers=exclude_providers)
             if skip is not None:
                 skipped.append(skip)
                 continue

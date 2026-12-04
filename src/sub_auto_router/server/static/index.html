@@ -85,7 +85,7 @@
       font-size: 1.05rem;
       font-weight: 600;
     }
-    button, select {
+    button, select, input {
       font: inherit;
       color: var(--text);
       background: var(--surface);
@@ -96,6 +96,7 @@
       transition: background 0.15s, border-color 0.15s;
     }
     button:hover { background: var(--surface-alt); }
+    input { cursor: text; }
     button.primary {
       background: var(--accent);
       border-color: var(--accent);
@@ -188,6 +189,7 @@
       padding: 16px;
       box-shadow: var(--shadow);
     }
+    [hidden] { display: none !important; }
     .profile-toolbar {
       display: flex;
       flex-wrap: wrap;
@@ -195,6 +197,9 @@
       gap: 10px;
       margin-bottom: 14px;
     }
+    .profile-editor { border: 0; padding: 0; margin: 0; min-width: 0; }
+    .profile-message { margin: 10px 0; font-size: 0.83rem; }
+    .profile-message.error { color: var(--danger); }
     .candidate-list {
       display: flex;
       flex-direction: column;
@@ -203,7 +208,7 @@
     }
     .candidate-row {
       display: grid;
-      grid-template-columns: auto 1fr auto auto;
+      grid-template-columns: minmax(95px, 1fr) minmax(125px, 2fr) minmax(88px, 1fr) auto;
       align-items: center;
       gap: 10px;
       padding: 10px 12px;
@@ -211,10 +216,10 @@
       border-radius: 8px;
       background: var(--surface-alt);
     }
-    .candidate-info { min-width: 0; }
-    .candidate-title { font-weight: 600; font-size: 0.9rem; }
-    .candidate-sub { font-size: 0.78rem; color: var(--muted); }
-    .order-btns { display: flex; gap: 4px; }
+    .candidate-row label { display: grid; gap: 4px; min-width: 0; }
+    .candidate-row input, .candidate-row select { width: 100%; }
+    .order-btns { display: flex; gap: 4px; align-self: end; flex-wrap: wrap; }
+    .profile-name { width: min(100%, 240px); }
 
     .pick-box {
       padding: 12px;
@@ -257,7 +262,7 @@
     }
     .toast.show { opacity: 1; }
     @media (max-width: 640px) {
-      .candidate-row { grid-template-columns: 1fr auto; }
+      .candidate-row { grid-template-columns: minmax(80px, 1fr) minmax(100px, 1fr); }
     }
   </style>
 </head>
@@ -284,20 +289,36 @@
 
     <section>
       <div class="section-head">
-        <h2>场景库管理与实时路由预览</h2>
+        <h2>模型链</h2>
       </div>
       <div class="panel">
-        <div class="profile-toolbar">
-          <label class="muted" for="profile-select">场景</label>
-          <select id="profile-select"></select>
-          <label class="muted" for="strategy-select">策略</label>
-          <select id="strategy-select">
-            <option value="fallback">fallback</option>
-            <option value="burn-first">burn-first</option>
-          </select>
-          <button id="btn-save-profile" class="primary">保存配置</button>
-        </div>
-        <div id="candidates-list" class="candidate-list"></div>
+        <form id="profile-form">
+          <fieldset id="profile-editor" class="profile-editor" disabled>
+            <div class="profile-toolbar">
+              <label class="muted" for="profile-select">已保存的链</label>
+              <select id="profile-select"></select>
+              <button type="button" id="btn-new-profile">新建模型链</button>
+            </div>
+            <div class="profile-toolbar" id="profile-name-row" hidden>
+              <label class="muted" for="profile-name">链名</label>
+              <input id="profile-name" class="profile-name" type="text" placeholder="例如 digest-cheap" autocomplete="off">
+              <button type="button" id="btn-cancel-profile">取消新建</button>
+            </div>
+            <div class="profile-toolbar">
+              <label class="muted" for="strategy-select">策略</label>
+              <select id="strategy-select">
+                <option value="fallback">按顺序回退</option>
+                <option value="burn-first">按额度优先</option>
+              </select>
+            </div>
+            <div id="candidates-list" class="candidate-list"></div>
+            <div class="profile-toolbar">
+              <button type="button" id="btn-add-candidate">添加候选</button>
+              <button type="submit" class="primary">保存模型链</button>
+            </div>
+            <p id="profile-message" class="profile-message" role="status" hidden></p>
+          </fieldset>
+        </form>
         <div id="pick-preview" class="pick-box">加载路由预览中...</div>
       </div>
     </section>
@@ -311,9 +332,9 @@
         <table>
           <thead>
             <tr>
-              <th>时间 (UTC)</th>
+              <th>时间（北京时间）</th>
               <th>事件</th>
-              <th>场景</th>
+              <th>模型链</th>
               <th>节点 / 模型</th>
               <th>原因</th>
             </tr>
@@ -334,6 +355,8 @@
       status: null,
       profilesData: null,
       activeProfile: "",
+      creating: false,
+      previewRequest: 0,
       draftStrategy: "fallback",
       draftCandidates: [],
     };
@@ -353,7 +376,7 @@
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        throw new Error(data.error || `HTTP ${res.status}`);
+        throw new Error(data.errors?.join("；") || data.error || `HTTP ${res.status}`);
       }
       return data;
     }
@@ -372,6 +395,15 @@
         .replace(/</g, "&lt;")
         .replace(/>/g, "&gt;")
         .replace(/"/g, "&quot;");
+    }
+
+    const beijingTime = new Intl.DateTimeFormat("zh-CN", {
+      timeZone: "Asia/Shanghai", dateStyle: "short", timeStyle: "medium", hourCycle: "h23",
+    });
+
+    function formatTimestamp(iso) {
+      const date = new Date(iso);
+      return iso && Number.isFinite(date.getTime()) ? beijingTime.format(date) + " UTC+8" : "";
     }
 
     function formatCountdown(iso) {
@@ -458,75 +490,120 @@
       }).join("");
     }
 
+    const profileSelect = document.getElementById("profile-select");
+    const nameField = document.getElementById("profile-name");
+    const strategySelect = document.getElementById("strategy-select");
+
+    function profileMessage(message, isError = false) {
+      const field = document.getElementById("profile-message");
+      field.textContent = message;
+      field.classList.toggle("error", isError);
+      field.hidden = !message;
+    }
+
     function renderProfileControls() {
       const data = state.profilesData;
-      if (!data) return;
-      const select = document.getElementById("profile-select");
-      const names = Object.keys(data.profiles || {});
-      if (!state.activeProfile || !data.profiles[state.activeProfile]) {
-        state.activeProfile = data.default_profile && data.profiles[data.default_profile]
-          ? data.default_profile
-          : (names[0] || "");
+      const names = Object.keys(data.profiles);
+      if (!names.includes(state.activeProfile)) {
+        state.activeProfile = names.includes(data.default_profile) ? data.default_profile : (names[0] || "");
       }
-      select.innerHTML = names.map((n) =>
-        `<option value="${escapeHtml(n)}" ${n === state.activeProfile ? "selected" : ""}>${escapeHtml(n)}</option>`
-      ).join("");
-      loadDraftFromActiveProfile();
+      profileSelect.replaceChildren(...names.map((name) => new Option(name, name)));
+      profileSelect.value = state.activeProfile;
+      if (!state.activeProfile) {
+        startNewProfile();
+      } else {
+        loadDraftFromActiveProfile();
+      }
+      document.getElementById("profile-editor").disabled = false;
+    }
+
+    function setCreating(creating) {
+      state.creating = creating;
+      document.getElementById("profile-name-row").hidden = !creating;
+      document.getElementById("btn-cancel-profile").disabled = !state.activeProfile;
+      document.getElementById("btn-new-profile").disabled = creating;
+      profileSelect.disabled = creating;
     }
 
     function loadDraftFromActiveProfile() {
-      const profile = state.profilesData?.profiles?.[state.activeProfile];
-      if (!profile) return;
-      state.draftStrategy = profile.strategy || "fallback";
-      state.draftCandidates = (profile.candidates || []).map((c) => ({ ...c }));
-      document.getElementById("strategy-select").value = state.draftStrategy;
+      const profile = state.profilesData.profiles[state.activeProfile];
+      setCreating(false);
+      state.draftStrategy = profile.strategy;
+      state.draftCandidates = profile.candidates.map((candidate) => ({ ...candidate }));
+      strategySelect.value = state.draftStrategy;
+      profileMessage("");
       renderCandidates();
       refreshPickPreview();
     }
 
-    function renderCandidates() {
-      const list = document.getElementById("candidates-list");
-      const efforts = ["", ...(state.profilesData?.valid_reasoning_efforts || [])];
-      if (!state.draftCandidates.length) {
-        list.innerHTML = '<div class="muted">无候选节点</div>';
-        return;
-      }
-      list.innerHTML = state.draftCandidates.map((c, idx) => {
-        const effortOptions = efforts.map((e) => {
-          const label = e || "(默认)";
-          const selected = (c.reasoning_effort || "") === e ? "selected" : "";
-          return `<option value="${escapeHtml(e)}" ${selected}>${escapeHtml(label)}</option>`;
-        }).join("");
-        return `
-          <div class="candidate-row">
-            <div class="order-btns">
-              <button class="small" onclick="moveCandidate(${idx}, -1)" ${idx === 0 ? "disabled" : ""}>↑</button>
-              <button class="small" onclick="moveCandidate(${idx}, 1)" ${idx === state.draftCandidates.length - 1 ? "disabled" : ""}>↓</button>
-            </div>
-            <div class="candidate-info">
-              <div class="candidate-title">${escapeHtml(c.provider)} / ${escapeHtml(c.model)}</div>
-              <div class="candidate-sub">优先级 #${idx + 1}</div>
-            </div>
-            <label class="muted" style="font-size:0.78rem;">effort</label>
-            <select onchange="updateEffort(${idx}, this.value)">${effortOptions}</select>
-          </div>
-        `;
-      }).join("");
+    function startNewProfile() {
+      setCreating(true);
+      nameField.value = "";
+      state.draftStrategy = "fallback";
+      strategySelect.value = state.draftStrategy;
+      state.draftCandidates = [{ provider: "", model: "" }];
+      profileMessage("");
+      renderCandidates();
+      refreshPickPreview();
+      nameField.focus();
     }
 
-    window.moveCandidate = function(idx, delta) {
-      const target = idx + delta;
-      if (target < 0 || target >= state.draftCandidates.length) return;
-      const copy = [...state.draftCandidates];
-      [copy[idx], copy[target]] = [copy[target], copy[idx]];
-      state.draftCandidates = copy;
-      renderCandidates();
-    };
+    function renderCandidates() {
+      const list = document.getElementById("candidates-list");
+      const providers = state.profilesData.providers;
+      const efforts = ["", ...state.profilesData.valid_reasoning_efforts];
+      if (!state.draftCandidates.length) {
+        list.innerHTML = '<div class="muted">至少添加一个候选。</div>';
+        return;
+      }
+      function options(values, selected, emptyLabel) {
+        return values.map((value) =>
+          `<option value="${escapeHtml(value)}" ${value === selected ? "selected" : ""}>${escapeHtml(value || emptyLabel)}</option>`
+        ).join("");
+      }
+      list.innerHTML = state.draftCandidates.map((candidate, index) => `
+        <div class="candidate-row" data-index="${index}">
+          <label class="muted">订阅
+            <select data-field="provider" aria-label="候选 ${index + 1} 订阅">
+              ${options(["", ...providers], candidate.provider, "选择订阅")}
+            </select>
+          </label>
+          <label class="muted">模型
+            <input data-field="model" aria-label="候选 ${index + 1} 模型" value="${escapeHtml(candidate.model)}" autocomplete="off">
+          </label>
+          <label class="muted">推理强度
+            <select data-field="reasoning_effort" aria-label="候选 ${index + 1} 推理强度">
+              ${options(efforts, candidate.reasoning_effort || "", "默认")}
+            </select>
+          </label>
+          <div class="order-btns">
+            <button type="button" class="small" data-action="up" aria-label="上移候选 ${index + 1}" ${index === 0 ? "disabled" : ""}>↑</button>
+            <button type="button" class="small" data-action="down" aria-label="下移候选 ${index + 1}" ${index === state.draftCandidates.length - 1 ? "disabled" : ""}>↓</button>
+            <button type="button" class="small" data-action="remove" aria-label="移除候选 ${index + 1}">移除</button>
+          </div>
+        </div>
+      `).join("");
+    }
 
-    window.updateEffort = function(idx, value) {
-      if (!state.draftCandidates[idx]) return;
-      state.draftCandidates[idx].reasoning_effort = value || null;
-    };
+    const candidatesList = document.getElementById("candidates-list");
+    function updateCandidate(event) {
+      const field = event.target.dataset.field;
+      if (!field) return;
+      const index = Number(event.target.closest(".candidate-row").dataset.index);
+      state.draftCandidates[index][field] = event.target.value;
+    }
+    candidatesList.addEventListener("input", updateCandidate);
+    candidatesList.addEventListener("change", updateCandidate);
+    candidatesList.addEventListener("click", (event) => {
+      const action = event.target.dataset.action;
+      if (!action) return;
+      const index = Number(event.target.closest(".candidate-row").dataset.index);
+      const [candidate] = state.draftCandidates.splice(index, 1);
+      if (action !== "remove") {
+        state.draftCandidates.splice(index + (action === "up" ? -1 : 1), 0, candidate);
+      }
+      renderCandidates();
+    });
 
     window.setCooldown = async function(provider) {
       try {
@@ -555,7 +632,7 @@
     async function refreshStatus(forceRefresh = false) {
       const qs = forceRefresh ? "?refresh=1" : "";
       state.status = await apiFetch(`/api/status${qs}`);
-      document.getElementById("last-updated").textContent = `更新: ${state.status.checked_at || ""}`;
+      document.getElementById("last-updated").textContent = `更新: ${formatTimestamp(state.status.checked_at)}`;
       renderProviders();
     }
 
@@ -566,12 +643,14 @@
 
     async function refreshPickPreview() {
       const box = document.getElementById("pick-preview");
-      if (!state.activeProfile) {
-        box.textContent = "未选择场景";
+      const request = ++state.previewRequest;
+      if (state.creating || !state.activeProfile) {
+        box.textContent = "保存模型链后可预览选路。";
         return;
       }
       try {
         const res = await apiFetch(`/api/pick?profile=${encodeURIComponent(state.activeProfile)}`);
+        if (request !== state.previewRequest) return;
         const sel = res.selected
           ? `<strong>当前命中:</strong> ${escapeHtml(res.selected.provider)} / ${escapeHtml(res.selected.model)}${res.selected.reasoning_effort ? ` (effort=${escapeHtml(res.selected.reasoning_effort)})` : ""}`
           : `<strong>当前命中:</strong> <span style="color:var(--danger)">无可用节点</span>`;
@@ -580,7 +659,7 @@
           : `<div class="muted" style="margin-top:4px;">无跳过节点</div>`;
         box.innerHTML = `${sel}${skips}`;
       } catch (err) {
-        box.textContent = `预览失败: ${err.message}`;
+        if (request === state.previewRequest) box.textContent = `预览失败：${err.message}`;
       }
     }
 
@@ -595,7 +674,7 @@
         }
         tbody.innerHTML = events.map((e) => `
           <tr>
-            <td>${escapeHtml(e.timestamp)}</td>
+            <td>${escapeHtml(formatTimestamp(e.timestamp))}</td>
             <td><span class="badge">${escapeHtml(e.kind)}</span></td>
             <td>${escapeHtml(e.profile || "-")}</td>
             <td>${escapeHtml([e.provider, e.model].filter(Boolean).join(" / ") || "-")}</td>
@@ -616,36 +695,63 @@
       }
     });
 
-    document.getElementById("profile-select").addEventListener("change", (e) => {
-      state.activeProfile = e.target.value;
+    profileSelect.addEventListener("change", (event) => {
+      state.activeProfile = event.target.value;
       loadDraftFromActiveProfile();
     });
-
-    document.getElementById("strategy-select").addEventListener("change", (e) => {
-      state.draftStrategy = e.target.value;
+    document.getElementById("btn-new-profile").addEventListener("click", startNewProfile);
+    document.getElementById("btn-cancel-profile").addEventListener("click", loadDraftFromActiveProfile);
+    document.getElementById("btn-add-candidate").addEventListener("click", () => {
+      state.draftCandidates.push({ provider: "", model: "" });
+      renderCandidates();
+      candidatesList.lastElementChild.querySelector("select").focus();
+    });
+    strategySelect.addEventListener("change", (event) => {
+      state.draftStrategy = event.target.value;
     });
 
-    document.getElementById("btn-save-profile").addEventListener("click", async () => {
-      if (!state.activeProfile) return;
+    document.getElementById("profile-form").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const creating = state.creating;
+      const name = creating ? nameField.value.trim() : state.activeProfile;
+      if (!name || name === "." || name === ".." || name.includes("/")) {
+        profileMessage("请输入有效的链名，链名不能含斜线。", true);
+        nameField.focus();
+        return;
+      }
+      if (creating && Object.hasOwn(state.profilesData.profiles, name)) {
+        profileMessage("此链名已存在，请换一个名称。", true);
+        nameField.focus();
+        return;
+      }
+      const candidates = state.draftCandidates.map((candidate) => ({
+        ...candidate, model: candidate.model.trim(), reasoning_effort: candidate.reasoning_effort || null,
+      }));
+      if (!candidates.length || candidates.some((candidate) => !candidate.provider || !candidate.model)) {
+        profileMessage("请至少添加一个候选，并为每个候选填写订阅和模型。", true);
+        return;
+      }
+      const editor = document.getElementById("profile-editor");
+      editor.disabled = true;
+      profileMessage("正在保存…");
       try {
-        const candidates = state.draftCandidates.map((c) => {
-          const item = { provider: c.provider, model: c.model };
-          if (c.reasoning_effort) item.reasoning_effort = c.reasoning_effort;
-          if (c.extra_args && c.extra_args.length) item.extra_args = c.extra_args;
-          return item;
+        const headers = { "Content-Type": "application/json" };
+        if (creating) headers["If-None-Match"] = "*";
+        const result = await apiFetch(`/api/profiles/${encodeURIComponent(name)}`, {
+          method: "PUT", headers,
+          body: JSON.stringify({ strategy: state.draftStrategy, candidates }),
         });
-        await apiFetch(`/api/profiles/${encodeURIComponent(state.activeProfile)}`, {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            strategy: state.draftStrategy,
-            candidates,
-          }),
-        });
-        showToast(`已保存场景 ${state.activeProfile}`);
-        await Promise.all([refreshProfiles(), refreshEvents()]);
+        state.profilesData.profiles = { ...state.profilesData.profiles, [name]: result.profile };
+        state.activeProfile = name;
+        renderProfileControls();
+        profileMessage(`已保存模型链 ${name}`);
+        refreshEvents();
       } catch (err) {
-        showToast(`保存失败: ${err.message}`);
+        profileMessage(err.message === "profile_already_exists"
+          ? "此链名已存在，请换一个名称。"
+          : `保存失败：${err.message}`, true);
+      } finally {
+        editor.disabled = false;
       }
     });
 

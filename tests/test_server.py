@@ -7,6 +7,7 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -125,6 +126,97 @@ class UsageTextTests(unittest.TestCase):
 
 
 class ServerTests(unittest.TestCase):
+    def test_create_only_profile_preserves_existing_candidate_settings(self) -> None:
+        config = load_config(self.config_path)
+        config.profiles["coding"].candidates[0].extra_args = ("--sandbox", "read-only")
+        save_config(config, self.config_path)
+        status, _, _ = _http_request(
+            self.base_url, "/api/profiles/coding", method="PUT", headers={"If-None-Match": "*"},
+            body={"strategy": "fallback", "candidates": [{"provider": "claude", "model": "another"}]},
+        )
+        self.assertEqual(status, 412)
+        existing = load_config(self.config_path).profiles["coding"]
+        self.assertEqual(existing.description, "Primary coding profile")
+        candidates = [candidate.to_dict() for candidate in reversed(existing.candidates)]
+        status, _, raw = _http_request(self.base_url, "/api/profiles/coding", method="PUT", body={
+            "candidates": candidates,
+        })
+        self.assertEqual(status, 200)
+        updated = json.loads(raw)["profile"]
+        self.assertEqual(updated["description"], existing.description)
+        self.assertEqual(updated["strategy"], existing.strategy)
+        self.assertEqual(updated["candidates"], candidates)
+
+    def test_report_requires_json_content_type(self) -> None:
+        status, _, _ = _http_request(
+            self.base_url, "/api/report", method="POST",
+            headers={"Content-Type": "text/plain"},
+            body={"profile": "coding", "provider": "codex", "outcome": "rate_limit"},
+        )
+        self.assertEqual(status, 415)
+        self.assertEqual(StateStore(self.state_dir).list_events(), [])
+
+    def test_runtime_report_deduplicates_alert_and_keeps_longer_cooldown(self) -> None:
+        config = load_config(self.config_path)
+        config.alerts.feishu_enabled = True
+        save_config(config, self.config_path)
+        body = {"profile": "coding", "provider": "codex", "outcome": "quota_exhausted"}
+        with patch("sub_auto_router.notify.alerts.notify_card", return_value=True) as notify:
+            first = _http_request(self.base_url, "/api/report", method="POST", body={
+                **body, "retry_after_seconds": 600,
+            })
+            second = _http_request(self.base_url, "/api/report", method="POST", body={
+                **body, "retry_after_seconds": 60,
+            })
+        self.assertEqual((first[0], second[0]), (200, 200))
+        first_payload, second_payload = json.loads(first[2]), json.loads(second[2])
+        self.assertTrue(first_payload["notified"])
+        self.assertFalse(second_payload["notified"])
+        self.assertEqual(first_payload["cooldown"], second_payload["cooldown"])
+        notify.assert_called_once()
+
+    def test_pick_retry_excludes_provider_for_one_request(self) -> None:
+        for method, path, body in (
+            ("GET", "/api/pick?profile=coding&exclude_provider=codex", None),
+            ("POST", "/api/pick", {"profile": "coding", "exclude_provider": "codex"}),
+        ):
+            status, _, raw = _http_request(self.base_url, path, method=method, body=body)
+            pick = json.loads(raw)
+            self.assertEqual(status, 200)
+            self.assertEqual(pick["selected"]["provider"], "claude")
+            self.assertEqual(pick["skipped"][0]["reason"], "excluded_provider")
+            self.assertEqual(pick["execution"]["orca"], {
+                "agent": "claude", "model": "claude-sonnet-4-6", "effort": "medium",
+            })
+        _, _, raw = _http_request(self.base_url, "/api/pick?profile=coding")
+        self.assertEqual(json.loads(raw)["selected"]["provider"], "codex")
+        self.assertFalse(StateStore(self.state_dir).get_active_cooldowns())
+
+    def test_report_updates_cooldown_and_events_and_exhausts_only_requested_chain(self) -> None:
+        for provider, outcome in (("codex", "rate_limit"), ("claude", "auth_expired")):
+            status, _, raw = _http_request(self.base_url, "/api/report", method="POST", body={
+                "profile": "coding", "provider": provider, "outcome": outcome,
+                "retry_after_seconds": 120,
+            })
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(raw)["cooldown"]["reason"], outcome)
+        status, _, raw = _http_request(self.base_url, "/api/pick?profile=coding")
+        self.assertEqual(status, 200)
+        self.assertIsNone(json.loads(raw)["selected"])
+        store = StateStore(self.state_dir)
+        self.assertEqual([event.reason for event in store.list_events()], ["auth_expired", "rate_limit"])
+
+    def test_report_rejects_invalid_fields_and_unrelated_candidates(self) -> None:
+        base = {"profile": "coding", "provider": "codex", "outcome": "quota_exhausted"}
+        for change in (
+            {"provider": "kimi"}, {"model": "gpt-other"}, {"outcome": "free-form"},
+            {"retry_after_seconds": True}, {"retry_after_seconds": 99999999999},
+            {"stderr": "should never be stored"},
+        ):
+            status, _, _ = _http_request(self.base_url, "/api/report", method="POST", body=base | change)
+            self.assertEqual(status, 400)
+        self.assertEqual(StateStore(self.state_dir).list_events(), [])
+
     def setUp(self) -> None:
         self._tmpdir = tempfile.TemporaryDirectory()
         root = Path(self._tmpdir.name)
