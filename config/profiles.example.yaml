@@ -135,6 +135,39 @@ profiles:
         model: grok-4.5
         reasoning_effort: low
 
+  reading-prep:
+    strategy: fallback
+    description: Reading preparation, a short Markdown response from source metadata.
+    candidates:
+      - provider: codex
+        model: gpt-6-luna
+        reasoning_effort: low
+      - provider: antigravity
+        model: gemini-4-hydrogen
+        reasoning_effort: low
+
+  digest-cheap:
+    strategy: fallback
+    description: Low-cost screening and frontmatter extraction.
+    candidates:
+      - provider: codex
+        model: gpt-6-luna
+        reasoning_effort: low
+      - provider: grok
+        model: grok-4.5
+        reasoning_effort: low
+
+  digest-writer:
+    strategy: fallback
+    description: Long-form article generation.
+    candidates:
+      - provider: codex
+        model: gpt-6.2-sol
+        reasoning_effort: low
+      - provider: claude
+        model: claude-sonnet-5-5
+        reasoning_effort: low
+
 alerts:
   feishu_enabled: false
   warn_remaining_pct: 15.0

@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shlex
 import sys
 from typing import Sequence
 
 from sub_auto_router.config import load_config, load_env_settings, resolve_config_path, validate_config
+from sub_auto_router.dispatch import orca_parameters
 from sub_auto_router.models import ProviderStatus, RouteEvent, format_utc
 from sub_auto_router.notify import run_watch, send_test_notification
 from sub_auto_router.providers import PROVIDERS, probe_all
@@ -121,6 +123,7 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Bypass probe cache before selecting a candidate.",
     )
+    pick_parser.add_argument("--exclude-provider", help="Skip this provider for this selection.")
 
     # run
     run_parser = subparsers.add_parser(
@@ -150,6 +153,32 @@ def _build_parser() -> argparse.ArgumentParser:
         nargs="*",
         help="Arguments forwarded to the target CLI (prefix flags with '--').",
     )
+
+    exec_parser = subparsers.add_parser("exec", help="Run one prompt non-interactively using a subscription.")
+    exec_parser.add_argument("profile", help="Model chain name.")
+    prompt_input = exec_parser.add_mutually_exclusive_group()
+    prompt_input.add_argument("--stdin", action="store_true", help="Read the prompt from stdin.")
+    prompt_input.add_argument("--prompt", help="Short prompt. Piped stdin is the default.")
+    exec_parser.add_argument("--dry-run", action="store_true")
+    exec_parser.add_argument("--max-retries", type=int, default=1, help="Fallback attempts in this chain (default: 1).")
+    exec_parser.add_argument("--refresh", action="store_true")
+    exec_parser.add_argument("--timeout", type=float, default=300, help="Seconds per provider attempt (default: 300).")
+    _add_json_flag(exec_parser)
+
+    orca_parser = subparsers.add_parser("orca", help="Dispatch a profile to an existing Orca workspace.")
+    orca_parser.add_argument("profile", help="Model chain name.")
+    orca_parser.add_argument("--mode", choices=("agent", "worker"), default="agent")
+    orca_parser.add_argument("--environment", default="local", help="Saved Orca environment or local.")
+    orca_parser.add_argument("--worktree", default="current", help="Existing Orca workspace selector.")
+    orca_parser.add_argument("--router-url", default=os.environ.get("SUB_ROUTER_URL"), help="Router on the execution host.")
+    orca_parser.add_argument("--orca-bin", help="Override the Orca CLI executable.")
+    orca_parser.add_argument("--exclude-provider", help="Skip a provider for a retry of the same chain.")
+    orca_parser.add_argument("--timeout", type=float, default=90, help="Seconds for a bridge operation.")
+    orca_parser.add_argument("--retry-of", help="Failed Orca dispatch ID for a retry on the same task.")
+    orca_input = orca_parser.add_mutually_exclusive_group()
+    orca_input.add_argument("--prompt", help="Short agent prompt or worker spec. Piped stdin is the default.")
+    orca_input.add_argument("--stdin", action="store_true", help="Read agent prompt or worker spec from stdin.")
+    orca_input.add_argument("--task", help="Existing Orca task ID in worker mode.")
 
     # serve
     serve_parser = subparsers.add_parser(
@@ -425,14 +454,18 @@ def _handle_pick(args: argparse.Namespace) -> int:
 
     profile = config.profiles[profile_name]
     store = StateStore(state_dir=args.state_dir)
-    provider_names = list(dict.fromkeys(c.provider for c in profile.candidates))
+    excluded = {args.exclude_provider} if args.exclude_provider else set()
+    if excluded - config.providers.keys():
+        print("Error: Unknown excluded provider", file=sys.stderr)
+        return 1
+    provider_names = list(dict.fromkeys(c.provider for c in profile.candidates if c.provider not in excluded))
     statuses = probe_all(
         config,
         state_store=store,
         refresh=bool(args.refresh),
         provider_names=provider_names,
     )
-    decision = pick_candidate(profile_name, config, statuses)
+    decision = pick_candidate(profile_name, config, statuses, exclude_providers=excluded)
 
     command: list[str] | None = None
     if decision.selected is not None:
@@ -443,6 +476,7 @@ def _handle_pick(args: argparse.Namespace) -> int:
     if args.as_json:
         payload = decision.to_dict()
         payload["command"] = command
+        payload["execution"] = {"orca": orca_parameters(decision.selected)} if decision.selected else None
         print(json.dumps(payload, indent=2, ensure_ascii=False))
         return 0 if decision.selected is not None else 1
 
@@ -473,11 +507,26 @@ def _handle_run(args: argparse.Namespace) -> int:
         print(f"Error: Unknown profile '{args.profile}'", file=sys.stderr)
         return 1
 
-    extra_args = list(args.extra_args or []) + list(getattr(args, "forwarded_args", []) or [])
+    headless = args.command == "exec"
+    extra_args = list(getattr(args, "extra_args", None) or []) + args.forwarded_args
     if extra_args and extra_args[0] == "--":
         extra_args = extra_args[1:]
 
     store = StateStore(state_dir=args.state_dir)
+    prompt = None
+    if headless:
+        prompt = args.prompt
+        if prompt is None:
+            if args.dry_run:
+                prompt = ""
+            elif not args.stdin and sys.stdin.isatty():
+                print("Error: Pipe the prompt to stdin or use --prompt", file=sys.stderr)
+                return 1
+            else:
+                prompt = sys.stdin.read()
+        if not args.dry_run and not prompt.strip():
+            print("Error: Prompt must not be empty", file=sys.stderr)
+            return 1
     try:
         result = run_profile(
             args.profile,
@@ -485,6 +534,8 @@ def _handle_run(args: argparse.Namespace) -> int:
             config,
             store,
             dry_run=bool(args.dry_run),
+            prompt=prompt,
+            timeout=getattr(args, "timeout", 300),
             max_retries=int(args.max_retries),
             refresh=bool(args.refresh),
         )
@@ -507,15 +558,15 @@ def _handle_run(args: argparse.Namespace) -> int:
         print(shlex.join(result.command))
         return 0
 
-    if result.stdout:
+    if result.stdout and (not headless or result.returncode == 0):
         sys.stdout.write(result.stdout)
-        if not result.stdout.endswith("\n"):
+        if not headless and not result.stdout.endswith("\n"):
             sys.stdout.write("\n")
     if result.stderr:
         sys.stderr.write(result.stderr)
         if not result.stderr.endswith("\n"):
             sys.stderr.write("\n")
-    elif result.error:
+    if result.error and (headless or not result.stderr):
         print(f"Error: {result.error}", file=sys.stderr)
     return result.returncode
 
@@ -533,6 +584,33 @@ def _handle_serve(args: argparse.Namespace) -> int:
         token=token,
     )
     return 0
+
+
+def _handle_orca(args: argparse.Namespace) -> int:
+    from sub_auto_router.orca_bridge import OrcaBridgeError, OrcaOptions, route_to_orca
+
+    env = load_env_settings()
+    if args.environment != "local" and not args.router_url:
+        print("Error: Set --router-url to the router on the paired execution host", file=sys.stderr)
+        return 1
+    prompt = args.prompt
+    if args.task is None and prompt is None:
+        if not args.stdin and sys.stdin.isatty():
+            print("Error: Pipe the brief to stdin or use --prompt", file=sys.stderr)
+            return 1
+        prompt = sys.stdin.read()
+    try:
+        result = route_to_orca(OrcaOptions(
+            profile=args.profile, router_url=args.router_url or f"http://127.0.0.1:{env.port}",
+            router_token=env.token or "", binary=args.orca_bin or "", worktree=args.worktree,
+            environment=args.environment, mode=args.mode, prompt=prompt, task=args.task,
+            retry_of=args.retry_of, exclude_provider=args.exclude_provider, timeout=args.timeout,
+        ))
+    except (OrcaBridgeError, ValueError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+    return 0 if result["started"] else 1
 
 
 def _handle_watch(args: argparse.Namespace) -> int:
@@ -595,8 +673,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _handle_status(args)
     if args.command == "pick":
         return _handle_pick(args)
-    if args.command == "run":
+    if args.command in {"run", "exec"}:
         return _handle_run(args)
+    if args.command == "orca":
+        return _handle_orca(args)
     if args.command == "serve":
         return _handle_serve(args)
     if args.command == "watch":

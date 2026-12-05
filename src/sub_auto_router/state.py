@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import json
+import fcntl
 import os
 import tempfile
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Mapping
@@ -50,6 +52,13 @@ class StateStore:
     def _ensure_dir(self) -> None:
         self.state_dir.mkdir(parents=True, exist_ok=True)
 
+    @contextmanager
+    def locked(self, name: str):
+        self._ensure_dir()
+        with (self.state_dir / f".{name}.lock").open("a") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            yield
+
     def _read_json_dict(self, path: Path) -> dict[str, Any]:
         if not path.is_file():
             return {}
@@ -88,6 +97,7 @@ class StateStore:
         reason: str = "",
         *,
         now: datetime | None = None,
+        keep_longer: bool = False,
     ) -> dict[str, Any]:
         provider_key = provider.strip()
         if not provider_key:
@@ -98,27 +108,31 @@ class StateStore:
         current = utc_now() if now is None else (parse_utc(now) or utc_now())
         until = current + timedelta(seconds=float(seconds))
 
-        # Prune already-expired entries while updating
-        cooldowns = self._prune_cooldowns(self._read_json_dict(self.cooldowns_path), current)
         record = {
             "provider": provider_key,
             "until": format_utc(until),
             "reason": reason,
             "set_at": format_utc(current),
         }
-        cooldowns[provider_key] = record
-        self._write_json_atomic(self.cooldowns_path, cooldowns)
+        with self.locked("cooldowns"):
+            cooldowns = self._prune_cooldowns(self._read_json_dict(self.cooldowns_path), current)
+            existing = cooldowns.get(provider_key)
+            if keep_longer and existing and existing["until"] > record["until"]:
+                return dict(existing)
+            cooldowns[provider_key] = record
+            self._write_json_atomic(self.cooldowns_path, cooldowns)
         return dict(record)
 
     def clear_cooldown(self, provider: str) -> bool:
         provider_key = provider.strip()
         if not provider_key:
             return False
-        cooldowns = self._read_json_dict(self.cooldowns_path)
-        if provider_key not in cooldowns:
-            return False
-        del cooldowns[provider_key]
-        self._write_json_atomic(self.cooldowns_path, cooldowns)
+        with self.locked("cooldowns"):
+            cooldowns = self._read_json_dict(self.cooldowns_path)
+            if provider_key not in cooldowns:
+                return False
+            del cooldowns[provider_key]
+            self._write_json_atomic(self.cooldowns_path, cooldowns)
         return True
 
     def _prune_cooldowns(
@@ -175,12 +189,13 @@ class StateStore:
     # ------------------------------------------------------------------
 
     def save_status(self, status: ProviderStatus) -> None:
-        cache = self._read_json_dict(self.status_cache_path)
         payload = status.to_dict()
         if not payload.get("checked_at"):
             payload["checked_at"] = format_utc()
-        cache[status.provider] = payload
-        self._write_json_atomic(self.status_cache_path, cache)
+        with self.locked("status_cache"):
+            cache = self._read_json_dict(self.status_cache_path)
+            cache[status.provider] = payload
+            self._write_json_atomic(self.status_cache_path, cache)
 
     def get_cached_status(
         self,
@@ -208,9 +223,8 @@ class StateStore:
     # ------------------------------------------------------------------
 
     def append_event(self, event: RouteEvent) -> None:
-        self._ensure_dir()
         line = json.dumps(event.to_dict(), ensure_ascii=False) + "\n"
-        with self.events_path.open("a", encoding="utf-8") as handle:
+        with self.locked("events"), self.events_path.open("a", encoding="utf-8") as handle:
             handle.write(line)
 
     def list_events(self, limit: int = 50, *, newest_first: bool = True) -> list[RouteEvent]:

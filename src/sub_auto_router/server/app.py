@@ -18,6 +18,8 @@ from sub_auto_router.config import (
     save_config,
     validate_config,
 )
+from sub_auto_router.dispatch import ORCA_AGENTS, orca_parameters
+from sub_auto_router.feedback import report_outcome
 from sub_auto_router.models import (
     ProfileConfig,
     ProviderStatus,
@@ -55,6 +57,7 @@ class RouterServerContext:
         store: StateStore,
         *,
         refresh: bool = False,
+        provider_names: list[str] | None = None,
     ) -> dict[str, ProviderStatus]:
         probe_fn = self.probe_all_fn
         if probe_fn is None:
@@ -66,18 +69,20 @@ class RouterServerContext:
 
         raw_statuses: Mapping[str, ProviderStatus]
         if probe_fn is not None:
-            raw_statuses = _invoke_probe_fn(probe_fn, config, store, refresh=refresh)
+            raw_statuses = _invoke_probe_fn(
+                probe_fn, config, store, refresh=refresh, provider_names=provider_names,
+            )
         else:
             raw_statuses = _load_cached_statuses_fallback(config, store)
 
         active_cooldowns = store.get_active_cooldowns()
         merged: dict[str, ProviderStatus] = {}
-        provider_names = list(config.providers.keys())
-        for extra in raw_statuses.keys():
-            if extra not in config.providers:
-                provider_names.append(extra)
+        names = (
+            dict.fromkeys([*config.providers, *raw_statuses])
+            if provider_names is None else provider_names
+        )
 
-        for name in provider_names:
+        for name in names:
             base = raw_statuses.get(name)
             if base is None:
                 status = ProviderStatus(provider=name)
@@ -98,6 +103,7 @@ def _invoke_probe_fn(
     store: StateStore,
     *,
     refresh: bool,
+    provider_names: list[str] | None,
 ) -> Mapping[str, ProviderStatus]:
     """Call a probe_all function supporting flexible signatures."""
     sig = inspect.signature(probe_fn)
@@ -106,12 +112,14 @@ def _invoke_probe_fn(
     kwargs: dict[str, Any] = {}
     if has_var_kw or "refresh" in params:
         kwargs["refresh"] = refresh
+    if has_var_kw or "provider_names" in params:
+        kwargs["provider_names"] = provider_names
 
     positional_params = [
         p
         for p in params.values()
         if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-        and p.name != "refresh"
+        and p.name not in {"refresh", "provider_names"}
     ]
     if len(positional_params) >= 2:
         return probe_fn(config, store, **kwargs)
@@ -227,11 +235,11 @@ class RouterRequestHandler(BaseHTTPRequestHandler):
         auth_header = (self.headers.get("Authorization") or "").strip()
         if auth_header.startswith("Bearer "):
             candidate = auth_header[len("Bearer ") :].strip()
-            if hmac.compare_digest(candidate, expected):
+            if hmac.compare_digest(candidate.encode(), expected.encode()):
                 return True
 
         token_params = query.get("token")
-        if token_params and hmac.compare_digest(token_params[0], expected):
+        if token_params and hmac.compare_digest(token_params[0].encode(), expected.encode()):
             return True
 
         self._send_json(
@@ -265,7 +273,12 @@ class RouterRequestHandler(BaseHTTPRequestHandler):
             self._handle_api_profiles_get()
             return
         if path == "/api/pick":
-            self._handle_api_pick(query)
+            self._handle_api_pick({
+                "profile": (query.get("profile") or [""])[0],
+                "refresh": _parse_bool_param(query, "refresh"),
+                "exclude_provider": (query.get("exclude_provider") or [""])[0],
+                "execution": (query.get("execution") or [""])[0],
+            })
             return
         if path == "/api/events":
             self._handle_api_events(query)
@@ -282,7 +295,7 @@ class RouterRequestHandler(BaseHTTPRequestHandler):
 
         if path.startswith("/api/profiles/"):
             name = unquote(path[len("/api/profiles/") :]).strip()
-            if not name or "/" in name:
+            if not name or name in {".", ".."} or "/" in name or any(ord(char) < 32 for char in name):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_profile_name"})
                 return
             self._handle_api_profile_put(name)
@@ -299,6 +312,18 @@ class RouterRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/api/cooldown":
             self._handle_api_cooldown_post()
+            return
+        if path in {"/api/pick", "/api/report"}:
+            if path == "/api/report" and self.headers.get_content_type() != "application/json":
+                self._send_json(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {"error": "expected_application_json"})
+                return
+            body, err = self._read_json_body()
+            if err is not None or body is None:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": err or "invalid_json"})
+            elif path == "/api/pick":
+                self._handle_api_pick(body)
+            else:
+                self._handle_api_report(body)
             return
 
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
@@ -395,10 +420,23 @@ class RouterRequestHandler(BaseHTTPRequestHandler):
         with ctx.lock:
             config = ctx.load_router_config()
             existing = config.profiles.get(name)
+            if existing is not None and self.headers.get("If-None-Match") == "*":
+                self._send_json(HTTPStatus.PRECONDITION_FAILED, {"error": "profile_already_exists"})
+                return
+            candidates = body.get("candidates", [])
+            if not isinstance(candidates, list) or any(
+                not isinstance(item, dict)
+                or not isinstance(item.get("provider"), str)
+                or not isinstance(item.get("model"), str)
+                or (item.get("reasoning_effort") is not None and not isinstance(item["reasoning_effort"], str))
+                for item in candidates
+            ):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_candidate_fields"})
+                return
             payload: dict[str, Any] = {
                 "strategy": body.get("strategy", existing.strategy if existing else ""),
                 "description": body.get("description", existing.description if existing else ""),
-                "candidates": body.get("candidates", []),
+                "candidates": candidates,
             }
             try:
                 updated_profile = ProfileConfig.from_dict(payload, name=name)
@@ -420,7 +458,11 @@ class RouterRequestHandler(BaseHTTPRequestHandler):
                 )
                 return
 
-            saved_path = save_config(config, ctx.config_path)
+            try:
+                saved_path = save_config(config, ctx.config_path)
+            except OSError:
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "profile_save_failed"})
+                return
             store = ctx.make_store()
             store.append_event(
                 RouteEvent(
@@ -439,10 +481,20 @@ class RouterRequestHandler(BaseHTTPRequestHandler):
             },
         )
 
-    def _handle_api_pick(self, query: Mapping[str, list[str]]) -> None:
+    def _handle_api_pick(self, options: Mapping[str, Any]) -> None:
+        profile = options.get("profile", "")
+        exclude = options.get("exclude_provider", "")
+        refresh = options.get("refresh", False)
+        transport = options.get("execution", "")
+        if (
+            not isinstance(profile, str) or not isinstance(exclude, str)
+            or not isinstance(refresh, bool) or transport not in ("", "orca")
+        ):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_pick_options"})
+            return
         ctx = self.server.context
         config = ctx.load_router_config()
-        profile_param = (query.get("profile") or [""])[0].strip()
+        profile_param = profile.strip()
         if not profile_param:
             profile_param = str(config.defaults.get("profile") or "")
         if not profile_param and config.profiles:
@@ -455,11 +507,44 @@ class RouterRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
-        store = ctx.make_store()
-        refresh = _parse_bool_param(query, "refresh")
-        statuses = ctx.collect_statuses(config, store, refresh=refresh)
-        decision = pick_candidate(profile_param, config, statuses)
-        self._send_json(HTTPStatus.OK, decision.to_dict())
+        exclude = exclude.strip()
+        if exclude and exclude not in config.providers:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "unknown_exclude_provider"})
+            return
+        names = list(dict.fromkeys(
+            candidate.provider for candidate in config.profiles[profile_param].candidates
+            if candidate.provider != exclude and (transport != "orca" or candidate.provider in ORCA_AGENTS)
+        ))
+        statuses = ctx.collect_statuses(config, ctx.make_store(), refresh=refresh, provider_names=names)
+        decision = pick_candidate(
+            profile_param, config, statuses, exclude_providers={exclude},
+            supported_providers=ORCA_AGENTS if transport == "orca" else None,
+        )
+        payload = decision.to_dict()
+        payload["execution"] = (
+            {"orca": orca_parameters(decision.selected)} if decision.selected is not None else None
+        )
+        self._send_json(HTTPStatus.OK, payload)
+
+    def _handle_api_report(self, body: Mapping[str, Any]) -> None:
+        required = {"profile", "provider", "outcome"}
+        optional = {"model", "retry_after_seconds"}
+        if (
+            body.keys() - required - optional
+            or any(not isinstance(body.get(key), str) or not body[key].strip() for key in required)
+            or ("model" in body and (not isinstance(body["model"], str) or not body["model"].strip()))
+        ):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_report_fields"})
+            return
+        ctx = self.server.context
+        try:
+            payload = report_outcome(ctx.load_router_config(), ctx.make_store(), **body)
+        except KeyError:
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "unknown_profile"})
+        except ValueError as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+        else:
+            self._send_json(HTTPStatus.OK, payload)
 
     def _handle_api_cooldown_post(self) -> None:
         body, err = self._read_json_body()
