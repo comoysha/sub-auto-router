@@ -146,6 +146,18 @@ class HeadlessCLITests(unittest.TestCase):
         self.assertEqual(self.store.get_cooldown("claude")["reason"], "auth_expired")
         self.assertFalse(any(event.profile == "digest-writer" for event in self.store.list_events()))
 
+    def test_timeout_uses_next_provider_within_one_cli_call(self):
+        self.config.profiles["digest"] = ProfileConfig("digest", "fallback", [
+            Candidate("codex", "timeout"), Candidate("grok", "grok-model"),
+        ])
+        result = self.execute("digest", "payload", "--timeout", "0.5", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        data = json.loads(result.stdout)
+        self.assertEqual([(a["provider"], a["returncode"]) for a in data["attempts"]],
+                         [("codex", 124), ("grok", 0)])
+        self.assertEqual(data["stdout"].strip(), hashlib.sha256(b"payload").hexdigest())
+        self.assertFalse(self.store.get_active_cooldowns())
+
     def test_empty_response_and_timeout_fail_without_provider_cooldown(self):
         candidate = self.config.profiles["codex"].candidates[0]
         candidate.model = "empty"

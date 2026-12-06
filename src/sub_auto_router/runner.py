@@ -341,15 +341,18 @@ def run_profile(
             )
         )
 
-        if outcome in COOLDOWN_OUTCOMES or (prompt is not None and outcome != "success"):
+        timed_out = prompt is not None and exec_res.returncode == 124
+        has_backup = any(name != selected.provider for name in targets)
+        failover = outcome in COOLDOWN_OUTCOMES or (timed_out and has_backup)
+        if failover or (prompt is not None and outcome != "success"):
             report_outcome(
                 config, state_store, profile=profile_name, provider=selected.provider,
                 model=selected.model, outcome=outcome,
-                event_kind="failover" if outcome in COOLDOWN_OUTCOMES else "execution_report",
+                event_kind="failover" if failover else "execution_report",
                 details={"attempt": attempt_no, "returncode": exec_res.returncode},
             )
 
-        if outcome not in COOLDOWN_OUTCOMES:
+        if not failover:
             return RunResult(
                 profile=profile_name,
                 decision=decision,
