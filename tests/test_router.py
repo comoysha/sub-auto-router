@@ -257,6 +257,30 @@ class RouterTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             pick_candidate("test", bad_config, {"codex": _healthy_status("codex")}, now=self.now)
 
+    def test_grouped_windows_only_check_matching_model_family(self) -> None:
+        ag_status = _healthy_status(
+            "antigravity",
+            windows=[
+                QuotaWindow(name="Gemini Models/weekly", remaining_pct=0.0, window_seconds=604800),
+                QuotaWindow(name="Gemini Models/5h", remaining_pct=0.0, window_seconds=18000),
+                QuotaWindow(name="Claude and GPT models/weekly", remaining_pct=100.0, window_seconds=604800),
+                QuotaWindow(name="Claude and GPT models/5h", remaining_pct=100.0, window_seconds=18000),
+            ],
+        )
+        config = _make_config(
+            strategy="fallback",
+            candidates=[
+                Candidate("antigravity", "gemini-4-neon"),
+                Candidate("antigravity", "claude-sonnet-5-5"),
+            ],
+        )
+        decision = pick_candidate("test", config, {"antigravity": ag_status}, now=self.now)
+        self.assertIsNotNone(decision.selected)
+        assert decision.selected is not None
+        self.assertEqual(decision.selected.model, "claude-sonnet-5-5")
+        self.assertEqual(len(decision.skipped), 1)
+        self.assertIn("Gemini Models/weekly", decision.skipped[0].reason)
+
 
 if __name__ == "__main__":
     unittest.main()
