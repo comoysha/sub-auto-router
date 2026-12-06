@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from sub_auto_router.models import (
+    ProviderModelCatalog,
     ProviderStatus,
     RouteEvent,
     format_utc,
@@ -47,6 +48,7 @@ class StateStore:
         self.state_dir = resolve_state_dir(state_dir, env=env)
         self.cooldowns_path = self.state_dir / "cooldowns.json"
         self.status_cache_path = self.state_dir / "status_cache.json"
+        self.models_cache_path = self.state_dir / "models_cache.json"
         self.events_path = self.state_dir / "events.jsonl"
 
     def _ensure_dir(self) -> None:
@@ -217,6 +219,40 @@ class StateStore:
         if age_seconds > float(ttl_seconds):
             return None
         return ProviderStatus.from_dict(entry)
+
+    # ------------------------------------------------------------------
+    # Discovered model catalog cache
+    # ------------------------------------------------------------------
+
+    def save_models(self, catalog: ProviderModelCatalog) -> None:
+        payload = catalog.to_dict()
+        if not payload.get("checked_at"):
+            payload["checked_at"] = format_utc()
+        with self.locked("models_cache"):
+            cache = self._read_json_dict(self.models_cache_path)
+            cache[catalog.provider] = payload
+            self._write_json_atomic(self.models_cache_path, cache)
+
+    def get_cached_models(
+        self,
+        provider: str,
+        ttl_seconds: float | int,
+        now: datetime | None = None,
+    ) -> ProviderModelCatalog | None:
+        if isinstance(ttl_seconds, bool) or ttl_seconds <= 0:
+            return None
+        cache = self._read_json_dict(self.models_cache_path)
+        entry = cache.get(provider)
+        if not isinstance(entry, Mapping):
+            return None
+        checked_at = parse_utc(entry.get("checked_at"))
+        if checked_at is None:
+            return None
+        current = utc_now() if now is None else (parse_utc(now) or utc_now())
+        age_seconds = (current - checked_at).total_seconds()
+        if age_seconds > float(ttl_seconds):
+            return None
+        return ProviderModelCatalog.from_dict(entry)
 
     # ------------------------------------------------------------------
     # Event log (JSONL)

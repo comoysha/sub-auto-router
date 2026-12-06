@@ -22,6 +22,7 @@ from sub_auto_router.dispatch import ORCA_AGENTS, orca_parameters
 from sub_auto_router.feedback import report_outcome
 from sub_auto_router.models import (
     ProfileConfig,
+    ProviderModelCatalog,
     ProviderStatus,
     RouteEvent,
     RouterConfig,
@@ -43,6 +44,7 @@ class RouterServerContext:
     state_dir: str | Path | None = None
     token: str = ""
     probe_all_fn: Callable[..., Mapping[str, ProviderStatus]] | None = None
+    discover_models_fn: Callable[..., Mapping[str, ProviderModelCatalog]] | None = None
     lock: threading.Lock = field(default_factory=threading.Lock)
 
     def load_router_config(self) -> RouterConfig:
@@ -95,6 +97,32 @@ class RouterServerContext:
             merged[name] = status
 
         return merged
+
+    def collect_models(
+        self,
+        config: RouterConfig,
+        store: StateStore,
+        *,
+        refresh: bool = False,
+        provider_names: list[str] | None = None,
+    ) -> dict[str, ProviderModelCatalog]:
+        discover_fn = self.discover_models_fn
+        if discover_fn is None:
+            try:
+                from sub_auto_router.providers import discover_all_models as default_discover_all  # type: ignore[import-not-found]
+            except ImportError:
+                default_discover_all = None
+            discover_fn = default_discover_all
+
+        if discover_fn is not None:
+            raw = discover_fn(config, store, refresh=refresh, provider_names=provider_names)
+            return dict(raw)
+
+        names = list(config.providers.keys()) if provider_names is None else provider_names
+        return {
+            name: ProviderModelCatalog(provider=name, models=[], source="none", checked_at=format_utc(utc_now()))
+            for name in names
+        }
 
 
 def _invoke_probe_fn(
@@ -268,6 +296,9 @@ class RouterRequestHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/status":
             self._handle_api_status(query)
+            return
+        if path == "/api/models":
+            self._handle_api_models(query)
             return
         if path == "/api/profiles":
             self._handle_api_profiles_get()
@@ -611,6 +642,37 @@ class RouterRequestHandler(BaseHTTPRequestHandler):
             {"provider": provider, "cleared": cleared},
         )
 
+    def _handle_api_models(self, query: Mapping[str, list[str]]) -> None:
+        ctx = self.server.context
+        config = ctx.load_router_config()
+        store = ctx.make_store()
+        refresh = _parse_bool_param(query, "refresh")
+        raw_providers = query.get("provider")
+        provider_names: list[str] | None = None
+        if raw_providers:
+            parsed_names = [
+                part.strip()
+                for item in raw_providers
+                for part in item.split(",")
+                if part.strip()
+            ]
+            if parsed_names:
+                provider_names = parsed_names
+
+        catalogs = ctx.collect_models(
+            config,
+            store,
+            refresh=refresh,
+            provider_names=provider_names,
+        )
+        self._send_json(
+            HTTPStatus.OK,
+            {
+                "checked_at": format_utc(utc_now()),
+                "providers": {name: catalog.to_dict() for name, catalog in catalogs.items()},
+            },
+        )
+
     def _handle_api_events(self, query: Mapping[str, list[str]]) -> None:
         raw_limit = (query.get("limit") or ["50"])[0].strip()
         try:
@@ -643,6 +705,7 @@ def create_server(
     state_dir: str | Path | None = None,
     token: str = "",
     probe_all_fn: Callable[..., Mapping[str, ProviderStatus]] | None = None,
+    discover_models_fn: Callable[..., Mapping[str, ProviderModelCatalog]] | None = None,
 ) -> RouterHTTPServer:
     """Create a configured ThreadingHTTPServer instance without starting serve_forever."""
     context = RouterServerContext(
@@ -650,6 +713,7 @@ def create_server(
         state_dir=state_dir,
         token=token or "",
         probe_all_fn=probe_all_fn,
+        discover_models_fn=discover_models_fn,
     )
     return RouterHTTPServer((host, int(port)), context)
 

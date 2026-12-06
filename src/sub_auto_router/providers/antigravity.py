@@ -9,7 +9,9 @@ from typing import Any, Callable, Mapping, Sequence
 
 from sub_auto_router.models import (
     Candidate,
+    ModelOption,
     ProviderConfig,
+    ProviderModelCatalog,
     ProviderStatus,
     QuotaWindow,
     RouterConfig,
@@ -111,6 +113,56 @@ def parse_antigravity_usage_report(report: Any) -> list[QuotaWindow]:
                 )
             )
     return windows
+
+
+_EFFORT_SUFFIX_RE = re.compile(r"^(?P<base>.+)-(?P<effort>low|medium|high|xhigh|max)$")
+_EFFORT_ORDER = ("low", "medium", "high", "xhigh", "max")
+
+
+def parse_antigravity_models_output(output: str) -> list[ModelOption]:
+    """Parse `agy models` stdout and collapse effort-suffixed entries into base models."""
+    grouped: dict[str, dict[str, Any]] = {}
+    order: list[str] = []
+    for raw_line in (output or "").splitlines():
+        # Strip carriage-return spinner fragments if present.
+        line = raw_line.split("\r")[-1].strip()
+        if not line or line.lower().startswith("fetching "):
+            continue
+        match = re.match(r"^([A-Za-z0-9._:/-]+)\s+(.+)$", line)
+        if not match:
+            continue
+        raw_id, raw_label = match.group(1).strip(), match.group(2).strip()
+        suffix = _EFFORT_SUFFIX_RE.match(raw_id)
+        if suffix:
+            base_id = suffix.group("base")
+            effort = suffix.group("effort")
+            clean_label = re.sub(r"\s*\((Low|Medium|High|XHigh|Max)\)\s*$", "", raw_label, flags=re.IGNORECASE).strip()
+            if base_id not in grouped:
+                grouped[base_id] = {"label": clean_label or base_id, "efforts": []}
+                order.append(base_id)
+            if effort not in grouped[base_id]["efforts"]:
+                grouped[base_id]["efforts"].append(effort)
+        else:
+            if raw_id not in grouped:
+                grouped[raw_id] = {"label": raw_label or raw_id, "efforts": []}
+                order.append(raw_id)
+
+    models: list[ModelOption] = []
+    for mid in order:
+        entry = grouped[mid]
+        efforts = sorted(
+            entry["efforts"],
+            key=lambda e: _EFFORT_ORDER.index(e) if e in _EFFORT_ORDER else 99,
+        )
+        models.append(
+            ModelOption(
+                id=mid,
+                label=entry["label"],
+                efforts=tuple(efforts),
+                source="agy-models",
+            )
+        )
+    return models
 
 
 class AntigravityProvider(BaseProvider):
@@ -247,6 +299,57 @@ class AntigravityProvider(BaseProvider):
                 installed=False,
                 authenticated=False,
             )
+
+    def list_models(
+        self,
+        config: ProviderConfig | RouterConfig | None = None,
+        timeout: float = 15,
+    ) -> ProviderModelCatalog:
+        checked_at = format_utc(utc_now())
+        binary_path = self.find_binary(config)
+        if not binary_path:
+            return ProviderModelCatalog(
+                provider=self.name,
+                models=[],
+                source="none",
+                checked_at=checked_at,
+                error=f"CLI binary not found: {self.resolve_binary(config)}",
+            )
+        try:
+            proc = self._command_runner([binary_path, "models"], float(timeout))
+        except subprocess.TimeoutExpired:
+            return ProviderModelCatalog(
+                provider=self.name,
+                models=[],
+                source="agy-models",
+                checked_at=checked_at,
+                error="Antigravity models discovery timed out",
+            )
+        except Exception as exc:
+            return ProviderModelCatalog(
+                provider=self.name,
+                models=[],
+                source="agy-models",
+                checked_at=checked_at,
+                error=f"Antigravity models discovery failed: {type(exc).__name__}",
+            )
+
+        if proc.returncode != 0:
+            return ProviderModelCatalog(
+                provider=self.name,
+                models=[],
+                source="agy-models",
+                checked_at=checked_at,
+                error=f"agy models exited with code {proc.returncode}",
+            )
+
+        models = parse_antigravity_models_output(proc.stdout)
+        return ProviderModelCatalog(
+            provider=self.name,
+            models=models,
+            source="agy-models",
+            checked_at=checked_at,
+        )
 
     def build_command(
         self,

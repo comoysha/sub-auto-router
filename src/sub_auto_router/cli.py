@@ -11,7 +11,7 @@ from sub_auto_router.config import load_config, load_env_settings, resolve_confi
 from sub_auto_router.dispatch import orca_parameters
 from sub_auto_router.models import ProviderStatus, RouteEvent, format_utc
 from sub_auto_router.notify import run_watch, send_test_notification
-from sub_auto_router.providers import PROVIDERS, probe_all
+from sub_auto_router.providers import PROVIDERS, discover_all_models, probe_all
 from sub_auto_router.router import pick_candidate
 from sub_auto_router.runner import run_profile
 from sub_auto_router.server import run_server
@@ -102,6 +102,22 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Bypass probe cache and refresh provider quota status.",
     )
     status_parser.add_argument(
+        "--provider",
+        action="append",
+        dest="providers",
+        default=None,
+        help="Filter by provider name (repeatable or comma-separated).",
+    )
+
+    # models
+    models_parser = subparsers.add_parser("models", help="Discover locally available models for each provider.")
+    _add_json_flag(models_parser)
+    models_parser.add_argument(
+        "--refresh",
+        action="store_true",
+        help="Bypass model catalog cache and re-scan local CLI caches/commands.",
+    )
+    models_parser.add_argument(
         "--provider",
         action="append",
         dest="providers",
@@ -634,6 +650,50 @@ def _handle_watch(args: argparse.Namespace) -> int:
     return 0
 
 
+def _handle_models(args: argparse.Namespace) -> int:
+    try:
+        config = load_config(args.config)
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    store = StateStore(state_dir=args.state_dir)
+    provider_names = _parse_provider_filter(args.providers)
+    catalogs = discover_all_models(
+        config,
+        state_store=store,
+        refresh=bool(args.refresh),
+        provider_names=provider_names,
+    )
+
+    if args.as_json:
+        payload = {name: cat.to_dict() for name, cat in catalogs.items()}
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return 0
+
+    for name, cat in catalogs.items():
+        if cat.error and not cat.models:
+            print(f"{name}: ERROR ({cat.error})")
+            continue
+        if not cat.models:
+            print(f"{name}: (no local models discovered)")
+            continue
+        print(f"{name} ({cat.source or 'local'}):")
+        for m in cat.models:
+            tags: list[str] = []
+            if m.is_alias:
+                tags.append("alias")
+            if m.is_default:
+                tags.append("default")
+            if m.disabled:
+                tags.append("plan-locked")
+            if m.efforts:
+                tags.append(f"efforts={','.join(m.efforts)}")
+            tag_str = f" [{' | '.join(tags)}]" if tags else ""
+            print(f"  - {m.id}{tag_str}")
+    return 0
+
+
 def _handle_notify(args: argparse.Namespace) -> int:
     if args.notify_cmd == "test":
         ok = send_test_notification()
@@ -671,6 +731,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _handle_cooldown(args)
     if args.command == "status":
         return _handle_status(args)
+    if args.command == "models":
+        return _handle_models(args)
     if args.command == "pick":
         return _handle_pick(args)
     if args.command in {"run", "exec"}:

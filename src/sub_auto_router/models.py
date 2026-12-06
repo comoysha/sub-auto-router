@@ -45,6 +45,81 @@ def parse_utc(value: str | datetime | None) -> datetime | None:
 
 
 @dataclass
+class ModelOption:
+    id: str
+    label: str = ""
+    description: str = ""
+    efforts: tuple[str, ...] = ()
+    is_alias: bool = False
+    is_default: bool = False
+    disabled: bool = False
+    source: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "label": self.label or self.id,
+            "description": self.description,
+            "efforts": list(self.efforts),
+            "is_alias": bool(self.is_alias),
+            "is_default": bool(self.is_default),
+            "disabled": bool(self.disabled),
+            "source": self.source,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ModelOption:
+        raw_efforts = data.get("efforts") or ()
+        efforts = tuple(str(e).strip() for e in raw_efforts if str(e).strip())
+        return cls(
+            id=str(data["id"]),
+            label=str(data.get("label") or data["id"]),
+            description=str(data.get("description") or ""),
+            efforts=efforts,
+            is_alias=bool(data.get("is_alias", False)),
+            is_default=bool(data.get("is_default", False)),
+            disabled=bool(data.get("disabled", False)),
+            source=str(data.get("source") or ""),
+        )
+
+
+@dataclass
+class ProviderModelCatalog:
+    provider: str
+    models: list[ModelOption] = field(default_factory=list)
+    source: str = ""
+    checked_at: str | None = None
+    error: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "provider": self.provider,
+            "models": [m.to_dict() for m in self.models],
+            "source": self.source,
+            "checked_at": self.checked_at,
+            "error": self.error,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ProviderModelCatalog:
+        raw_models = data.get("models") or []
+        models = [
+            m if isinstance(m, ModelOption) else ModelOption.from_dict(m)
+            for m in raw_models
+            if isinstance(m, (ModelOption, Mapping)) and (isinstance(m, ModelOption) or m.get("id"))
+        ]
+        error = data.get("error")
+        checked_at = data.get("checked_at")
+        return cls(
+            provider=str(data["provider"]),
+            models=models,
+            source=str(data.get("source") or ""),
+            checked_at=str(checked_at) if checked_at is not None else None,
+            error=str(error) if error is not None else None,
+        )
+
+
+@dataclass
 class QuotaWindow:
     name: str
     remaining_pct: float

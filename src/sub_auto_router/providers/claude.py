@@ -14,7 +14,9 @@ from typing import Any, Callable, Mapping, Sequence
 
 from sub_auto_router.models import (
     Candidate,
+    ModelOption,
     ProviderConfig,
+    ProviderModelCatalog,
     ProviderStatus,
     QuotaWindow,
     RouterConfig,
@@ -383,11 +385,15 @@ class ClaudeProvider(BaseProvider):
         session_key_loader: SessionKeyLoader | None = None,
         http_get_json: HttpGetJsonFn | None = None,
         platform: str | None = None,
+        model_catalog_dir: str | Path | None = None,
     ) -> None:
         self._cookies_db = Path(cookies_db).expanduser() if cookies_db is not None else None
         self._session_key_loader = session_key_loader
         self._http_get_json = http_get_json or _default_http_get_json
         self._platform = platform if platform is not None else sys.platform
+        self._model_catalog_dir = (
+            Path(model_catalog_dir).expanduser() if model_catalog_dir is not None else None
+        )
 
     def _load_session_keys(self, timeout: float) -> list[str]:
         if self._session_key_loader is not None:
@@ -552,6 +558,116 @@ class ClaudeProvider(BaseProvider):
                 installed=False,
                 authenticated=False,
             )
+
+    def list_models(
+        self,
+        config: ProviderConfig | RouterConfig | None = None,
+        timeout: float = 15,
+    ) -> ProviderModelCatalog:
+        del config, timeout
+        checked_at = format_utc(utc_now())
+        models: list[ModelOption] = [
+            ModelOption(
+                id="opus",
+                label="Opus (常青别名)",
+                description="自动跟随最新 Opus 旗舰模型",
+                efforts=("low", "medium", "high", "xhigh", "max"),
+                is_alias=True,
+                source="cli-alias",
+            ),
+            ModelOption(
+                id="sonnet",
+                label="Sonnet (常青别名)",
+                description="自动跟随最新 Sonnet 均衡模型",
+                efforts=("low", "medium", "high", "xhigh", "max"),
+                is_alias=True,
+                is_default=True,
+                source="cli-alias",
+            ),
+            ModelOption(
+                id="haiku",
+                label="Haiku (常青别名)",
+                description="自动跟随最新 Haiku 高速模型",
+                efforts=("low", "medium", "high"),
+                is_alias=True,
+                source="cli-alias",
+            ),
+            ModelOption(
+                id="fable",
+                label="Fable (常青别名)",
+                description="自动跟随最新 Fable 深度推理模型",
+                efforts=("low", "medium", "high", "xhigh", "max"),
+                is_alias=True,
+                source="cli-alias",
+            ),
+        ]
+
+        catalog_dir = (
+            self._model_catalog_dir
+            if self._model_catalog_dir is not None
+            else Path.home() / ".claude" / "cache" / "model-catalog"
+        )
+        discovered: dict[str, ModelOption] = {}
+        order: list[str] = []
+        used_cache = False
+        if catalog_dir.is_dir():
+            parsed_files: list[tuple[float, dict[str, Any]]] = []
+            for path in catalog_dir.glob("*.json"):
+                if path.name == "published-floor.json":
+                    continue
+                try:
+                    data = json.loads(path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    continue
+                if not isinstance(data, dict):
+                    continue
+                fetched_at = data.get("fetchedAt")
+                ts = float(fetched_at) if isinstance(fetched_at, (int, float)) else path.stat().st_mtime
+                parsed_files.append((ts, data))
+            parsed_files.sort(key=lambda item: item[0], reverse=True)
+
+            for _, data in parsed_files:
+                catalog = data.get("catalog")
+                cfg = catalog.get("config") if isinstance(catalog, Mapping) else None
+                raw_models = cfg.get("models") if isinstance(cfg, Mapping) else None
+                if not isinstance(raw_models, list):
+                    continue
+                used_cache = True
+                for item in raw_models:
+                    if not isinstance(item, Mapping):
+                        continue
+                    mid = str(item.get("id") or "").strip()
+                    if not mid:
+                        continue
+                    disabled = bool(item.get("disabled", False))
+                    if mid in discovered:
+                        if discovered[mid].disabled and not disabled:
+                            discovered[mid].disabled = False
+                        continue
+                    label = str(item.get("name") or mid).strip()
+                    desc = str(item.get("description") or "").strip()
+                    runtime = item.get("runtime") if isinstance(item.get("runtime"), Mapping) else {}
+                    raw_efforts = runtime.get("effort_levels") or []
+                    efforts = tuple(str(e).strip() for e in raw_efforts if isinstance(e, str) and e.strip())
+                    discovered[mid] = ModelOption(
+                        id=mid,
+                        label=label,
+                        description=desc,
+                        efforts=efforts,
+                        disabled=disabled,
+                        source="model-catalog",
+                    )
+                    order.append(mid)
+
+        for mid in order:
+            models.append(discovered[mid])
+
+        return ProviderModelCatalog(
+            provider=self.name,
+            models=models,
+            source="cli-alias,model-catalog" if used_cache else "cli-alias",
+            checked_at=checked_at,
+        )
 
     def build_command(
         self,

@@ -13,11 +13,13 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from sub_auto_router.models import (
     Candidate,
+    ModelOption,
     ProviderConfig,
+    ProviderModelCatalog,
     ProviderStatus,
     QuotaWindow,
     RouterConfig,
@@ -329,6 +331,8 @@ class GrokProvider(BaseProvider):
         safe_storage_key_loader: SafeStorageKeyLoader | None = None,
         now_fn: Callable[[], float] | None = None,
         platform: str | None = None,
+        grok_home: Path | str | None = None,
+        models_runner: Callable[[list[str], float], subprocess.CompletedProcess[str]] | None = None,
     ) -> None:
         self._auth_path = Path(auth_path).expanduser() if auth_path is not None else None
         self._state_db_path = Path(state_db_path).expanduser() if state_db_path is not None else None
@@ -336,6 +340,8 @@ class GrokProvider(BaseProvider):
         self._safe_storage_key_loader = safe_storage_key_loader
         self._now_fn = now_fn or time.time
         self._platform = platform if platform is not None else sys.platform
+        self._grok_home = Path(grok_home).expanduser() if grok_home is not None else None
+        self._models_runner = models_runner
 
     def _candidate_tokens(self, timeout: float) -> tuple[list[str], str | None]:
         """Collect and sort candidate JWTs from ~/.grok/auth.json and Cursor state.vscdb (READ ONLY)."""
@@ -473,6 +479,153 @@ class GrokProvider(BaseProvider):
                 installed=False,
                 authenticated=False,
             )
+
+    def _resolve_grok_home(self) -> Path:
+        if self._grok_home is not None:
+            return self._grok_home
+        if self._auth_path is not None:
+            return self._auth_path.parent
+        env_home = os.environ.get("GROK_HOME", "").strip()
+        if env_home:
+            return Path(env_home).expanduser()
+        return Path.home() / ".grok"
+
+    def list_models(
+        self,
+        config: ProviderConfig | RouterConfig | None = None,
+        timeout: float = 15,
+    ) -> ProviderModelCatalog:
+        checked_at = format_utc(utc_now())
+        grok_home = self._resolve_grok_home()
+        seen: set[str] = set()
+        models: list[ModelOption] = []
+        sources: list[str] = []
+
+        # 1. agent-host/models_cache.json
+        cache_path = grok_home / "agent-host" / "models_cache.json"
+        if cache_path.is_file():
+            try:
+                raw = json.loads(cache_path.read_text(encoding="utf-8"))
+                raw_models = raw.get("models") if isinstance(raw, Mapping) else None
+                if isinstance(raw_models, Mapping):
+                    sources.append("models_cache.json")
+                    for item in raw_models.values():
+                        if not isinstance(item, Mapping):
+                            continue
+                        mid = str(item.get("name") or item.get("serverModelName") or "").strip()
+                        if not mid or mid in seen:
+                            continue
+                        seen.add(mid)
+                        label = str(item.get("clientDisplayName") or mid).strip()
+                        efforts: list[str] = []
+                        for pdef in item.get("parameterDefinitions") or []:
+                            if not isinstance(pdef, Mapping) or pdef.get("id") != "reasoning_effort":
+                                continue
+                            enum_vals = (
+                                (pdef.get("parameterType") or {})
+                                .get("enumParameter", {})
+                                .get("values", [])
+                            )
+                            for v in enum_vals:
+                                val = v.get("value") if isinstance(v, Mapping) else v
+                                if isinstance(val, str) and val.strip() and val.strip() not in efforts:
+                                    efforts.append(val.strip())
+                        models.append(
+                            ModelOption(
+                                id=mid,
+                                label=label,
+                                efforts=tuple(efforts),
+                                is_default=bool(item.get("defaultOn", False)),
+                                source="models_cache.json",
+                            )
+                        )
+            except (OSError, json.JSONDecodeError):
+                pass
+
+        # 2. build-desktop/model-catalog.json
+        catalog_path = grok_home / "build-desktop" / "model-catalog.json"
+        if catalog_path.is_file():
+            try:
+                raw = json.loads(catalog_path.read_text(encoding="utf-8"))
+                accounts = raw.get("accounts") if isinstance(raw, Mapping) else None
+                if isinstance(accounts, Mapping):
+                    for acct in accounts.values():
+                        if not isinstance(acct, Mapping):
+                            continue
+                        opts = (
+                            (((acct.get("slots") or {}).get("catalog") or {}).get("value") or {})
+                            .get("options")
+                        )
+                        if not isinstance(opts, list):
+                            continue
+                        if "model-catalog.json" not in sources:
+                            sources.append("model-catalog.json")
+                        for opt in opts:
+                            if not isinstance(opt, Mapping):
+                                continue
+                            mid = str(opt.get("id") or "").strip()
+                            if not mid or mid in seen:
+                                continue
+                            seen.add(mid)
+                            label = str(opt.get("label") or mid).strip()
+                            models.append(
+                                ModelOption(
+                                    id=mid,
+                                    label=label,
+                                    is_alias=(mid == "default"),
+                                    source="model-catalog.json",
+                                )
+                            )
+                        break
+            except (OSError, json.JSONDecodeError):
+                pass
+
+        # 3. Fallback to `grok models` CLI output when no local cache was found
+        if not models:
+            binary_path = self.find_binary(config)
+            if binary_path:
+                try:
+                    runner = self._models_runner or (
+                        lambda cmd, t: subprocess.run(
+                            cmd,
+                            stdin=subprocess.DEVNULL,
+                            capture_output=True,
+                            text=True,
+                            encoding="utf-8",
+                            errors="replace",
+                            timeout=t,
+                            check=False,
+                        )
+                    )
+                    proc = runner([binary_path, "models"], float(timeout))
+                    if proc.returncode == 0 and proc.stdout:
+                        sources.append("grok-cli")
+                        for line in proc.stdout.splitlines():
+                            m = re.match(r"^\s*([*-])\s+([A-Za-z0-9._:/-]+)(.*)$", line)
+                            if not m:
+                                continue
+                            mid = m.group(2).strip()
+                            if not mid or mid in seen:
+                                continue
+                            seen.add(mid)
+                            is_default = m.group(1) == "*" or "(default)" in m.group(3)
+                            models.append(
+                                ModelOption(
+                                    id=mid,
+                                    label=mid,
+                                    is_default=is_default,
+                                    source="grok-cli",
+                                )
+                            )
+                except Exception:
+                    pass
+
+        return ProviderModelCatalog(
+            provider=self.name,
+            models=models,
+            source=",".join(sources) if sources else "none",
+            checked_at=checked_at,
+        )
 
     def build_command(
         self,

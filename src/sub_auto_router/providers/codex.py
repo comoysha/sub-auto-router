@@ -11,7 +11,9 @@ from typing import Any, Callable, Mapping, Sequence
 
 from sub_auto_router.models import (
     Candidate,
+    ModelOption,
     ProviderConfig,
+    ProviderModelCatalog,
     ProviderStatus,
     QuotaWindow,
     RouterConfig,
@@ -356,6 +358,64 @@ class CodexProvider(BaseProvider):
                 installed=False,
                 authenticated=False,
             )
+
+    def list_models(
+        self,
+        config: ProviderConfig | RouterConfig | None = None,
+        timeout: float = 15,
+    ) -> ProviderModelCatalog:
+        del config, timeout
+        checked_at = format_utc(utc_now())
+        codex_home = self._resolve_codex_home()
+        cache_files = [
+            codex_home / "models_cache.codex_work_desktop.json",
+            codex_home / "models_cache.json",
+        ]
+        seen: set[str] = set()
+        models: list[ModelOption] = []
+        sources: list[str] = []
+        for path in cache_files:
+            if not path.is_file():
+                continue
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            raw_models = raw.get("models") if isinstance(raw, Mapping) else raw
+            if not isinstance(raw_models, list):
+                continue
+            sources.append(path.name)
+            for item in raw_models:
+                if not isinstance(item, Mapping):
+                    continue
+                slug = str(item.get("slug") or item.get("id") or "").strip()
+                if not slug or slug in seen:
+                    continue
+                seen.add(slug)
+                label = str(item.get("display_name") or slug).strip()
+                desc = str(item.get("description") or "").strip()
+                raw_levels = item.get("supported_reasoning_levels") or []
+                efforts: list[str] = []
+                if isinstance(raw_levels, list):
+                    for lvl in raw_levels:
+                        effort = lvl.get("effort") if isinstance(lvl, Mapping) else lvl
+                        if isinstance(effort, str) and effort.strip() and effort.strip() not in efforts:
+                            efforts.append(effort.strip())
+                models.append(
+                    ModelOption(
+                        id=slug,
+                        label=label,
+                        description=desc,
+                        efforts=tuple(efforts),
+                        source=path.name,
+                    )
+                )
+        return ProviderModelCatalog(
+            provider=self.name,
+            models=models,
+            source=",".join(sources) if sources else "none",
+            checked_at=checked_at,
+        )
 
     def build_command(
         self,

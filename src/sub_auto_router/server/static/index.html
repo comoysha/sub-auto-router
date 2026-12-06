@@ -261,6 +261,67 @@
       transition: opacity 0.2s;
     }
     .toast.show { opacity: 1; }
+    .model-field { display: flex; flex-direction: column; gap: 6px; }
+    .model-warn {
+      font-size: 0.76rem;
+      color: var(--warn);
+      line-height: 1.3;
+    }
+    .catalog-panel summary {
+      cursor: pointer;
+      font-weight: 600;
+      font-size: 0.95rem;
+      list-style: none;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+    }
+    .catalog-panel summary::-webkit-details-marker { display: none; }
+    .catalog-groups {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      margin-top: 14px;
+    }
+    .catalog-group-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 8px;
+      margin-bottom: 6px;
+    }
+    .catalog-chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .model-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 10px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      font-size: 0.8rem;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      cursor: pointer;
+    }
+    .model-chip:hover {
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+    .model-chip.disabled-model { opacity: 0.6; }
+    .chip-tag {
+      font-family: -apple-system, BlinkMacSystemFont, sans-serif;
+      font-size: 0.7rem;
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: rgba(37, 99, 235, 0.12);
+      color: var(--accent);
+    }
     @media (max-width: 640px) {
       .candidate-row { grid-template-columns: minmax(80px, 1fr) minmax(100px, 1fr); }
     }
@@ -325,6 +386,22 @@
 
     <section>
       <div class="section-head">
+        <h2>本机可用模型目录</h2>
+        <button id="btn-refresh-models" class="small">重新扫描本机模型</button>
+      </div>
+      <details id="catalog-panel" class="panel catalog-panel" open>
+        <summary>
+          <span>点击任意模型名即可复制（自动从本机各 CLI 缓存与命令读取）</span>
+          <span id="models-updated" class="muted">加载中...</span>
+        </summary>
+        <div id="models-catalog" class="catalog-groups">
+          <div class="muted">正在扫描本机可用模型...</div>
+        </div>
+      </details>
+    </section>
+
+    <section>
+      <div class="section-head">
         <h2>切换日志</h2>
         <button id="btn-refresh-events" class="small">刷新日志</button>
       </div>
@@ -354,6 +431,7 @@
       token: new URLSearchParams(window.location.search).get("token") || "",
       status: null,
       profilesData: null,
+      modelsData: null,
       activeProfile: "",
       creating: false,
       previewRequest: 0,
@@ -548,10 +626,76 @@
       nameField.focus();
     }
 
+    const CUSTOM_MODEL_VALUE = "__custom__";
+
+    function getProviderModels(provider) {
+      return state.modelsData?.providers?.[provider]?.models || [];
+    }
+
+    function copyText(text) {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        return navigator.clipboard.writeText(text).catch(() => fallbackCopyText(text));
+      }
+      return fallbackCopyText(text);
+    }
+
+    function fallbackCopyText(text) {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      try { document.execCommand("copy"); } finally { document.body.removeChild(ta); }
+    }
+
+    function renderModelCatalog() {
+      const container = document.getElementById("models-catalog");
+      const updated = document.getElementById("models-updated");
+      if (!state.modelsData || !state.modelsData.providers) {
+        container.innerHTML = '<div class="muted">暂无可用模型目录</div>';
+        updated.textContent = "未加载";
+        return;
+      }
+      updated.textContent = state.modelsData.checked_at ? `扫描: ${formatTimestamp(state.modelsData.checked_at)}` : "";
+      const entries = Object.entries(state.modelsData.providers);
+      if (!entries.length) {
+        container.innerHTML = '<div class="muted">暂无已配置订阅</div>';
+        return;
+      }
+      container.innerHTML = entries.map(([provider, cat]) => {
+        const models = cat.models || [];
+        const sourceText = cat.source && cat.source !== "none" ? `来源: ${cat.source}` : (cat.error || "未发现本地模型目录");
+        const chipsHtml = models.length
+          ? models.map((m) => {
+              const tags = [];
+              if (m.is_alias) tags.push('<span class="chip-tag">常青</span>');
+              if (m.is_default) tags.push('<span class="chip-tag">默认</span>');
+              if (m.disabled) tags.push('<span class="chip-tag">需套餐</span>');
+              const titleParts = [m.label && m.label !== m.id ? m.label : "", m.description || "", (m.efforts || []).length ? `effort: ${m.efforts.join("/")}` : ""].filter(Boolean);
+              return `
+                <button type="button" class="model-chip ${m.disabled ? "disabled-model" : ""}" data-copy-model="${escapeHtml(m.id)}" title="${escapeHtml(titleParts.join(" · "))}">
+                  <span>${escapeHtml(m.id)}</span>${tags.join("")}
+                </button>
+              `;
+            }).join("")
+          : `<span class="muted">${escapeHtml(cat.error || "未探测到模型，仍可手动输入")}</span>`;
+        return `
+          <div>
+            <div class="catalog-group-head">
+              <strong>${escapeHtml(provider)}</strong>
+              <span class="muted">${escapeHtml(sourceText)}</span>
+            </div>
+            <div class="catalog-chips">${chipsHtml}</div>
+          </div>
+        `;
+      }).join("");
+    }
+
     function renderCandidates() {
       const list = document.getElementById("candidates-list");
       const providers = state.profilesData.providers;
-      const efforts = ["", ...state.profilesData.valid_reasoning_efforts];
+      const defaultEfforts = state.profilesData.valid_reasoning_efforts;
       if (!state.draftCandidates.length) {
         list.innerHTML = '<div class="muted">至少添加一个候选。</div>';
         return;
@@ -561,28 +705,79 @@
           `<option value="${escapeHtml(value)}" ${value === selected ? "selected" : ""}>${escapeHtml(value || emptyLabel)}</option>`
         ).join("");
       }
-      list.innerHTML = state.draftCandidates.map((candidate, index) => `
-        <div class="candidate-row" data-index="${index}">
-          <label class="muted">订阅
-            <select data-field="provider" aria-label="候选 ${index + 1} 订阅">
-              ${options(["", ...providers], candidate.provider, "选择订阅")}
-            </select>
-          </label>
-          <label class="muted">模型
-            <input data-field="model" aria-label="候选 ${index + 1} 模型" value="${escapeHtml(candidate.model)}" autocomplete="off">
-          </label>
-          <label class="muted">推理强度
-            <select data-field="reasoning_effort" aria-label="候选 ${index + 1} 推理强度">
-              ${options(efforts, candidate.reasoning_effort || "", "默认")}
-            </select>
-          </label>
-          <div class="order-btns">
-            <button type="button" class="small" data-action="up" aria-label="上移候选 ${index + 1}" ${index === 0 ? "disabled" : ""}>↑</button>
-            <button type="button" class="small" data-action="down" aria-label="下移候选 ${index + 1}" ${index === state.draftCandidates.length - 1 ? "disabled" : ""}>↓</button>
-            <button type="button" class="small" data-action="remove" aria-label="移除候选 ${index + 1}">移除</button>
+      list.innerHTML = state.draftCandidates.map((candidate, index) => {
+        const catalogModels = getProviderModels(candidate.provider);
+        const matchedModel = catalogModels.find((m) => m.id === candidate.model);
+        const isStale = Boolean(candidate.provider && candidate.model && catalogModels.length > 0 && !matchedModel && !candidate._customModel);
+        const useCustomInput = Boolean(candidate._customModel || isStale || catalogModels.length === 0);
+
+        let modelControlHtml = "";
+        if (catalogModels.length > 0) {
+          const selectVal = matchedModel && !candidate._customModel ? candidate.model : (useCustomInput && candidate.model ? CUSTOM_MODEL_VALUE : (candidate._customModel ? CUSTOM_MODEL_VALUE : ""));
+          const modelOpts = [
+            `<option value="" ${selectVal === "" ? "selected" : ""}>选择模型</option>`,
+            ...catalogModels.map((m) => {
+              const badges = [];
+              if (m.is_alias) badges.push("常青");
+              if (m.is_default) badges.push("默认");
+              if (m.disabled) badges.push("需套餐");
+              const extra = badges.length ? ` [${badges.join("/")}]` : "";
+              const labelText = m.label && m.label !== m.id ? `${m.id} — ${m.label}${extra}` : `${m.id}${extra}`;
+              return `<option value="${escapeHtml(m.id)}" ${m.id === selectVal ? "selected" : ""}>${escapeHtml(labelText)}</option>`;
+            }),
+            `<option value="${CUSTOM_MODEL_VALUE}" ${selectVal === CUSTOM_MODEL_VALUE ? "selected" : ""}>自定义输入...</option>`,
+          ].join("");
+          const customInputHtml = selectVal === CUSTOM_MODEL_VALUE
+            ? `<input data-field="model" aria-label="候选 ${index + 1} 自定义模型" placeholder="输入模型 ID" value="${escapeHtml(candidate.model)}" autocomplete="off">`
+            : "";
+          const warnHtml = isStale
+            ? `<span class="model-warn">⚠️ 不在当前本机模型目录，可能已退役</span>`
+            : "";
+          modelControlHtml = `
+            <div class="model-field">
+              <select data-field="model_select" aria-label="候选 ${index + 1} 模型">${modelOpts}</select>
+              ${customInputHtml}
+              ${warnHtml}
+            </div>
+          `;
+        } else {
+          modelControlHtml = `
+            <input data-field="model" aria-label="候选 ${index + 1} 模型" placeholder="输入模型 ID" value="${escapeHtml(candidate.model)}" autocomplete="off">
+          `;
+        }
+
+        const supportedEfforts = matchedModel && (matchedModel.efforts || []).length
+          ? matchedModel.efforts
+          : defaultEfforts;
+        const currentEffort = candidate.reasoning_effort || "";
+        const effortValues = ["", ...supportedEfforts];
+        if (currentEffort && !effortValues.includes(currentEffort)) {
+          effortValues.push(currentEffort);
+        }
+
+        return `
+          <div class="candidate-row" data-index="${index}">
+            <label class="muted">订阅
+              <select data-field="provider" aria-label="候选 ${index + 1} 订阅">
+                ${options(["", ...providers], candidate.provider, "选择订阅")}
+              </select>
+            </label>
+            <label class="muted">模型
+              ${modelControlHtml}
+            </label>
+            <label class="muted">推理强度
+              <select data-field="reasoning_effort" aria-label="候选 ${index + 1} 推理强度">
+                ${options(effortValues, currentEffort, "默认")}
+              </select>
+            </label>
+            <div class="order-btns">
+              <button type="button" class="small" data-action="up" aria-label="上移候选 ${index + 1}" ${index === 0 ? "disabled" : ""}>↑</button>
+              <button type="button" class="small" data-action="down" aria-label="下移候选 ${index + 1}" ${index === state.draftCandidates.length - 1 ? "disabled" : ""}>↓</button>
+              <button type="button" class="small" data-action="remove" aria-label="移除候选 ${index + 1}">移除</button>
+            </div>
           </div>
-        </div>
-      `).join("");
+        `;
+      }).join("");
     }
 
     const candidatesList = document.getElementById("candidates-list");
@@ -590,7 +785,34 @@
       const field = event.target.dataset.field;
       if (!field) return;
       const index = Number(event.target.closest(".candidate-row").dataset.index);
-      state.draftCandidates[index][field] = event.target.value;
+      const candidate = state.draftCandidates[index];
+      if (field === "provider") {
+        candidate.provider = event.target.value;
+        candidate._customModel = false;
+        const catalogModels = getProviderModels(candidate.provider);
+        if (catalogModels.length && !catalogModels.some((m) => m.id === candidate.model)) {
+          const preferred = catalogModels.find((m) => m.is_default && !m.disabled) || catalogModels.find((m) => !m.disabled) || catalogModels[0];
+          candidate.model = preferred ? preferred.id : "";
+        }
+        renderCandidates();
+        return;
+      }
+      if (field === "model_select") {
+        const val = event.target.value;
+        if (val === CUSTOM_MODEL_VALUE) {
+          candidate._customModel = true;
+          renderCandidates();
+          const row = candidatesList.querySelector(`.candidate-row[data-index="${index}"]`);
+          const input = row && row.querySelector('input[data-field="model"]');
+          if (input) input.focus();
+        } else {
+          candidate._customModel = false;
+          candidate.model = val;
+          renderCandidates();
+        }
+        return;
+      }
+      candidate[field] = event.target.value;
     }
     candidatesList.addEventListener("input", updateCandidate);
     candidatesList.addEventListener("change", updateCandidate);
@@ -639,6 +861,15 @@
     async function refreshProfiles() {
       state.profilesData = await apiFetch("/api/profiles");
       renderProfileControls();
+    }
+
+    async function refreshModels(forceRefresh = false) {
+      const qs = forceRefresh ? "?refresh=1" : "";
+      state.modelsData = await apiFetch(`/api/models${qs}`);
+      renderModelCatalog();
+      if (state.profilesData) {
+        renderCandidates();
+      }
     }
 
     async function refreshPickPreview() {
@@ -724,7 +955,7 @@
         nameField.focus();
         return;
       }
-      const candidates = state.draftCandidates.map((candidate) => ({
+      const candidates = state.draftCandidates.map(({ _customModel, ...candidate }) => ({
         ...candidate, model: candidate.model.trim(), reasoning_effort: candidate.reasoning_effort || null,
       }));
       if (!candidates.length || candidates.some((candidate) => !candidate.provider || !candidate.model)) {
@@ -756,10 +987,31 @@
     });
 
     document.getElementById("btn-refresh-events").addEventListener("click", refreshEvents);
+    document.getElementById("btn-refresh-models").addEventListener("click", async () => {
+      const btn = document.getElementById("btn-refresh-models");
+      btn.disabled = true;
+      btn.textContent = "正在扫描...";
+      try {
+        await refreshModels(true);
+        showToast("已重新扫描本机模型目录");
+      } catch (err) {
+        showToast(`扫描失败: ${err.message}`);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "重新扫描本机模型";
+      }
+    });
+    document.getElementById("models-catalog").addEventListener("click", (event) => {
+      const chip = event.target.closest("[data-copy-model]");
+      if (!chip) return;
+      const modelId = chip.dataset.copyModel;
+      copyText(modelId);
+      showToast(`已复制模型名: ${modelId}`);
+    });
 
     (async function init() {
       try {
-        await Promise.all([refreshStatus(false), refreshProfiles(), refreshEvents()]);
+        await Promise.all([refreshStatus(false), refreshModels(false), refreshProfiles(), refreshEvents()]);
       } catch (err) {
         showToast(`初始化失败: ${err.message}`);
       }

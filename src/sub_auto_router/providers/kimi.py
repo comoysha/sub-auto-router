@@ -5,6 +5,7 @@ import json
 import os
 import re
 import time
+import tomllib
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -12,7 +13,9 @@ from typing import Any, Callable, Mapping, Sequence
 
 from sub_auto_router.models import (
     Candidate,
+    ModelOption,
     ProviderConfig,
+    ProviderModelCatalog,
     ProviderStatus,
     QuotaWindow,
     RouterConfig,
@@ -295,6 +298,7 @@ class KimiProvider(BaseProvider):
         http_post: HttpPostFn | None = None,
         now_fn: Callable[[], float] | None = None,
         allow_non_rotating_refresh: bool = True,
+        model_config_paths: Sequence[str | Path] | None = None,
     ) -> None:
         self._config_path = Path(config_path).expanduser() if config_path is not None else None
         self._config_paths = (
@@ -304,6 +308,11 @@ class KimiProvider(BaseProvider):
         self._now_fn = now_fn or time.time
         self._allow_non_rotating_refresh = allow_non_rotating_refresh
         self._minted_token: str | None = None
+        self._model_config_paths = (
+            [Path(p).expanduser() for p in model_config_paths]
+            if model_config_paths is not None
+            else None
+        )
 
     def _resolve_candidate_paths(self) -> list[Path]:
         if self._config_paths is not None:
@@ -569,6 +578,64 @@ class KimiProvider(BaseProvider):
                 installed=False,
                 authenticated=False,
             )
+
+    def list_models(
+        self,
+        config: ProviderConfig | RouterConfig | None = None,
+        timeout: float = 15,
+    ) -> ProviderModelCatalog:
+        del config, timeout
+        checked_at = format_utc(utc_now())
+        toml_paths = (
+            list(self._model_config_paths)
+            if self._model_config_paths is not None
+            else [
+                Path.home() / ".kimi-code" / "config.toml",
+                Path.home() / ".kimi" / "config.toml",
+            ]
+        )
+        seen: set[str] = set()
+        models: list[ModelOption] = []
+        sources: list[str] = []
+        for path in toml_paths:
+            if not path.is_file():
+                continue
+            try:
+                parsed = tomllib.loads(path.read_text(encoding="utf-8"))
+            except (OSError, tomllib.TOMLDecodeError):
+                continue
+            if not isinstance(parsed, Mapping):
+                continue
+            default_model = str(parsed.get("default_model") or "").strip()
+            raw_models = parsed.get("models")
+            if not isinstance(raw_models, Mapping):
+                continue
+            sources.append(path.name)
+            for key, meta in raw_models.items():
+                mid = str(key).strip()
+                if not mid or mid in seen:
+                    continue
+                seen.add(mid)
+                meta_map = meta if isinstance(meta, Mapping) else {}
+                short_name = str(meta_map.get("model") or mid).strip()
+                ctx = meta_map.get("max_context_size")
+                ctx_desc = f"{int(ctx) // 1024}K ctx" if isinstance(ctx, int) and ctx > 0 else ""
+                models.append(
+                    ModelOption(
+                        id=mid,
+                        label=short_name,
+                        description=ctx_desc,
+                        is_default=(mid == default_model),
+                        source=path.name,
+                    )
+                )
+        models.sort(key=lambda m: (0 if m.is_default else 1))
+        return ProviderModelCatalog(
+            provider=self.name,
+            models=models,
+            source=",".join(sources) if sources else "none",
+            checked_at=checked_at,
+        )
 
     def build_command(
         self,

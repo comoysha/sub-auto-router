@@ -10,7 +10,9 @@ from typing import Any, Mapping, Sequence
 
 from sub_auto_router.models import (
     Candidate,
+    ModelOption,
     ProviderConfig,
+    ProviderModelCatalog,
     ProviderStatus,
     QuotaWindow,
     RouterConfig,
@@ -174,6 +176,20 @@ class BaseProvider(ABC):
         timeout: float = 10,
     ) -> ProviderStatus:
         """Read-only probe of local installation, login state, and quota windows."""
+
+    def list_models(
+        self,
+        config: ProviderConfig | RouterConfig | None = None,
+        timeout: float = 15,
+    ) -> ProviderModelCatalog:
+        """Read-only discovery of locally available models for this provider."""
+        del config, timeout
+        return ProviderModelCatalog(
+            provider=self.name,
+            models=[],
+            source="none",
+            checked_at=format_utc(utc_now()),
+        )
 
     @abstractmethod
     def build_command(
