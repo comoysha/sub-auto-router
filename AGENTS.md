@@ -10,3 +10,9 @@
 - **技术栈约束**：后端与 CLI 使用 Python + `uv`；前端 Web 面板保持极简轻量（单页静态 HTML/JS 或轻量服务端渲染，不引入重型前端构建链）。
 - **适配器隔离**：各供应商（Codex、Kimi、Grok、Antigravity、Claude Code）的探测与执行适配相互隔离；单个供应商失效不得影响其他供应商与路由主流程。
 - **测试先行**：新增或修改探测/路由/熔断/通知逻辑必须补充不依赖本机真实状态文件的单元测试，确保在干净的 GitHub Actions 环境中 `uv run pytest` 或 `python3 -m unittest` 稳定通过。
+
+## 研发底座协作（dev-platform）
+
+- 本项目已接入 `~/dev-platform` 底座，项目配置见仓库根 `dev-platform.json`。
+- 任务开发在隔离 worktree 中进行，提交验收前运行 `~/dev-platform/tools/merge/gate.py prepare` 执行全量检查。
+- 外部贡献者未安装 `~/dev-platform` 时，可直接通过 `uv sync --locked` 与 `uv run --locked python -m unittest discover -s tests -v` 独立运行与测试，不强依赖底座。
