@@ -1,0 +1,25 @@
+{
+  "multica_project": "sub-auto-router",
+  "base_branch": "main",
+  "merge": {
+    "checks": "bash scripts/dev/checks.sh",
+    "method": "squash",
+    "on_confirmed": "~/dev-platform/tools/merge/gate.py confirm --multica"
+  },
+  "tests": {
+    "runner": "uv run --locked python -m unittest -v",
+    "pattern": "tests/test_*.py"
+  },
+  "not_needed": {
+    "worktree.port_range": "本地 CLI 与常驻路由工具，无需为每次 worktree 分配独立 Web 测试台端口段",
+    "worktree.setup": "纯 Python + uv 项目，测试通过临时目录与内存态隔离，无需额外工作目录初始化脚本",
+    "worktree.shared_files": "公开开源仓库，单元测试不依赖本机真实 .env 或供应商凭据文件",
+    "worktree.data_isolation": "单元测试全程使用临时目录隔离状态，不读写 ~/.config/sub-auto-router 正式配置",
+    "worktree.teardown": "无常驻测试台进程或副本库，移除 worktree 时无需额外清理",
+    "testbench.up": "本地 CLI 与常驻路由工具，无需在 gate.py prepare 时启动独立 Web 测试台",
+    "release.packages": "开源 Python CLI 工具，不打包桌面或移动端应用安装包",
+    "release.branch_package": "无独立客户端分支测试包，通过本地单测门禁验收",
+    "release.deploy": "本地运行工具，无远程服务端自动部署流程",
+    "main.after_sync": "本机 launchd 常驻服务由用户按需通过 launchd_script 手动管理，不在主库同步后自动重启"
+  }
+}
