@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 import subprocess
 from pathlib import Path
@@ -36,6 +35,12 @@ _UNAUTH_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"unauthorized|\b401\b", re.IGNORECASE),
 )
 
+_NETWORK_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"network|offline|connection\s+(refused|reset|closed|error)", re.IGNORECASE),
+    re.compile(r"timed?\s*out|timeout|deadline\s+exceeded", re.IGNORECASE),
+    re.compile(r"no\s+such\s+host|dns|unreachable|EOF|dial\s+tcp|tls", re.IGNORECASE),
+)
+
 CommandRunner = Callable[[list[str], float], subprocess.CompletedProcess[str]]
 
 
@@ -44,6 +49,7 @@ def _default_command_runner(cmd: list[str], timeout: float) -> subprocess.Comple
         cmd,
         cwd=Path.home(),
         stdin=subprocess.DEVNULL,
+        start_new_session=True,
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -54,7 +60,7 @@ def _default_command_runner(cmd: list[str], timeout: float) -> subprocess.Comple
 
 
 def parse_antigravity_usage_report(report: Any) -> list[QuotaWindow]:
-    """Parse 5h and weekly quota windows from `agy --print /usage --output-format json`."""
+    """Parse 5h and weekly quota windows from `agy usage --json`."""
     if not isinstance(report, Mapping):
         return []
     command = report.get("command")
@@ -199,20 +205,7 @@ class AntigravityProvider(BaseProvider):
                     checked_at=checked_at,
                 )
 
-            print_timeout_s = max(1, int(timeout))
-            cmd = [
-                binary_path,
-                "--print",
-                "/usage",
-                "--output-format",
-                "json",
-                "--print-timeout",
-                f"{print_timeout_s}s",
-                "--log-file",
-                os.devnull,
-                "--settings",
-                '{"disableSlashCommands":false}',
-            ]
+            cmd = [binary_path, "usage", "--json"]
             last_failure: ProviderStatus | None = None
             for _ in range(self._attempts):
                 try:
@@ -224,14 +217,18 @@ class AntigravityProvider(BaseProvider):
                         authenticated=True,
                         healthy=False,
                         windows=[],
-                        error="Antigravity /usage probe timed out",
+                        error="Antigravity usage probe timed out",
                         checked_at=checked_at,
                     )
                     continue
 
                 combined_err = f"{proc.stdout or ''}\n{proc.stderr or ''}"
                 if proc.returncode != 0:
-                    unauth = any(p.search(combined_err) for p in _UNAUTH_PATTERNS)
+                    is_network = any(p.search(combined_err) for p in _NETWORK_PATTERNS)
+                    # Network failures are never treated as a logout.
+                    unauth = not is_network and any(
+                        p.search(combined_err) for p in _UNAUTH_PATTERNS
+                    )
                     detail = (proc.stderr or proc.stdout or "").strip().splitlines()
                     summary = detail[0][:160] if detail else f"exit code {proc.returncode}"
                     last_failure = ProviderStatus(
@@ -240,7 +237,11 @@ class AntigravityProvider(BaseProvider):
                         authenticated=not unauth,
                         healthy=False,
                         windows=[],
-                        error=f"Antigravity /usage failed: {summary}",
+                        error=(
+                            f"Antigravity usage network error: {summary}"
+                            if is_network
+                            else f"Antigravity usage failed: {summary}"
+                        ),
                         checked_at=checked_at,
                     )
                     if unauth:
@@ -256,7 +257,7 @@ class AntigravityProvider(BaseProvider):
                         authenticated=True,
                         healthy=False,
                         windows=[],
-                        error="Invalid JSON output from Antigravity /usage",
+                        error="Invalid JSON output from Antigravity usage",
                         checked_at=checked_at,
                     )
                     continue
@@ -269,7 +270,7 @@ class AntigravityProvider(BaseProvider):
                         authenticated=True,
                         healthy=False,
                         windows=[],
-                        error="No usable quota windows in Antigravity /usage output",
+                        error="No usable quota windows in Antigravity usage output",
                         checked_at=checked_at,
                     )
                     continue
@@ -290,7 +291,7 @@ class AntigravityProvider(BaseProvider):
                 authenticated=True,
                 healthy=False,
                 windows=[],
-                error="No usable quota windows in Antigravity /usage output",
+                error="No usable quota windows in Antigravity usage output",
                 checked_at=checked_at,
             )
         except Exception as exc:
