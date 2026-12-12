@@ -839,6 +839,32 @@ class AntigravityProviderTests(unittest.TestCase):
         self.assertIsNone(by_name["Gemini Models/weekly"].resets_at)
         self.assertAlmostEqual(by_name["Claude and GPT models/5h"].remaining_pct, 100.0)
 
+    def test_probe_uses_native_usage_command_and_classifies_network_error(self) -> None:
+        seen: list[list[str]] = []
+
+        def runner(cmd: list[str], timeout: float):
+            seen.append(cmd)
+            return subprocess.CompletedProcess(
+                args=cmd, returncode=1, stdout="", stderr="dial tcp: network is unreachable"
+            )
+
+        provider = AntigravityProvider(command_runner=runner)
+        with mock.patch.object(AntigravityProvider, "find_binary", return_value="/mock/agy"):
+            status = provider.probe(timeout=5)
+        self.assertEqual(seen[0], ["/mock/agy", "usage", "--json"])
+        self.assertTrue(status.authenticated)
+        self.assertFalse(status.healthy)
+        self.assertIn("network", status.error or "")
+
+    def test_probe_auth_failure_marks_unauthenticated(self) -> None:
+        proc = subprocess.CompletedProcess(
+            args=["agy"], returncode=1, stdout="", stderr="Not logged in"
+        )
+        provider = AntigravityProvider(command_runner=lambda cmd, timeout: proc)
+        with mock.patch.object(AntigravityProvider, "find_binary", return_value="/mock/agy"):
+            status = provider.probe(timeout=5)
+        self.assertFalse(status.authenticated)
+
     def test_probe_timeout_and_build_command_with_effort(self) -> None:
         def timeout_runner(cmd: list[str], timeout: float):
             raise subprocess.TimeoutExpired(cmd=cmd, timeout=timeout)
