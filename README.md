@@ -18,6 +18,28 @@
 
 环境要求：Python `>= 3.12` 与 [`uv`](https://docs.astral.sh/uv/)。
 
+### 方式一：软件化安装（推荐，与源码仓解耦）
+
+使用仓库根目录的 `install.sh` 将运行态隔离安装到 `~/.local/share/sub-auto-router/{releases/<ver>,current}`，并在 `~/.local/bin/` 下维护 `sub-auto-router` 与 `sar` 命令入口，升级/回滚/默认卸载均严格保留用户配置与运行状态：
+
+```bash
+# 从 GitHub Releases 安装最新版本并校验 SHA-256
+./install.sh install
+
+# 或从本地源码目录离线安装（并可选接管 macOS LaunchAgent）
+./install.sh install --from-local --with-service
+
+# 常用生命周期命令
+./install.sh status
+./install.sh upgrade
+./install.sh rollback
+./install.sh uninstall
+```
+
+完整四目录布局、环境变量覆写、离线安装包校验、LaunchAgent 逻辑路径迁移及打 tag 发版流程见 [docs/release-and-install.md](docs/release-and-install.md)。
+
+### 方式二：从源码开发运行
+
 ```bash
 # 1. 克隆仓库并进入目录
 git clone https://github.com/comoysha/sub-auto-router.git
