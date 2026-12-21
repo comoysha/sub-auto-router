@@ -3,10 +3,14 @@ name = "sub-auto-router"
 version = "0.1.0"
 description = "Local auto-router and quota monitor for subscription AI CLIs"
 readme = "README.md"
+license = { text = "MIT" }
 authors = [
     { email = "shylockjoy@gmail.com" }
 ]
 requires-python = ">=3.12"
+classifiers = [
+    "License :: OSI Approved :: MIT License",
+]
 dependencies = [
     "pyyaml>=6.0",
     "requests>=2.32",

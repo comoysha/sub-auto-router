@@ -251,3 +251,7 @@ export FEISHU_NOTIFY_WEBHOOK="https://open.feishu.cn/open-apis/bot/v2/hook/<your
 - **不消费刷新令牌**：绝不调用会触发轮换失效的 `refresh_token` 流程，避免导致官方 CLI 登录态掉线。
 - **不记录明文凭据**：严禁在标准输出、错误日志、Web 面板或通知卡片中打印 Token、Cookie、JWT 或完整 Webhook URL。
 - **零 AI 运行时**：路由决策、额度探测、冷却熔断、Web 面板、SwiftBar 插件与飞书通知全部为确定性代码，运行时不调用任何大模型。
+
+## 开源协议
+
+MIT License — 详见 [LICENSE](LICENSE)。
