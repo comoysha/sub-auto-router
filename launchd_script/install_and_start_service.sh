@@ -122,7 +122,12 @@ with open(output, "wb") as handle:
     plistlib.dump(plist, handle)
 PY
 
-plutil -lint "$staged"
+if command -v plutil >/dev/null 2>&1; then
+    plutil -lint "$staged"
+elif [[ "$skip_launchd" != "1" ]]; then
+    echo "plutil is required to validate LaunchAgent plist" >&2
+    exit 1
+fi
 
 if [[ "$skip_launchd" == "1" ]]; then
     if (( replace == 1 )); then
