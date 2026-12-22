@@ -35,6 +35,11 @@ from sub_auto_router.state import StateStore
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 INDEX_HTML_PATH = STATIC_DIR / "index.html"
+DASHBOARD_ICONS = {
+    "/favicon-16.png": STATIC_DIR / "favicon-16.png",
+    "/favicon-32.png": STATIC_DIR / "favicon-32.png",
+    "/apple-touch-icon.png": STATIC_DIR / "apple-touch-icon.png",
+}
 MAX_BODY_BYTES = 1024 * 1024  # 1 MiB
 
 
@@ -285,6 +290,11 @@ class RouterRequestHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
         query = parse_qs(parsed.query)
+        # Browsers fetch these public assets separately from the dashboard.
+        icon_path = DASHBOARD_ICONS.get(path)
+        if icon_path is not None and icon_path.is_file():
+            self._send_bytes(HTTPStatus.OK, icon_path.read_bytes(), "image/png")
+            return
         if not self._check_auth(query):
             return
 

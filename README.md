@@ -137,7 +137,7 @@ uv run sub-auto-router notify test
 
 启动 `sub-auto-router serve` 后：
 
-- **本地 Web 面板**：浏览器打开 `http://127.0.0.1:8787`，查看各订阅节点健康度、窗口剩余额度、冷却状态与最近切换记录。
+- **本地 Web 面板**：浏览器打开 `http://127.0.0.1:8787`，查看各订阅节点健康度、窗口剩余额度、冷却状态与最近切换记录。支持浏览器标签页图标与 iOS 主屏幕图标。
 - **状态 API**：`GET /api/status` 返回完整 JSON 状态（供 Web 面板与 SwiftBar 插件消费）。
 - **移动端精简接口**：`GET /usage` 返回轻量汇总数据，适合配合 **Tailscale** 在局域网/手机端（如 iPhone 快捷指令）随时查询。
 
