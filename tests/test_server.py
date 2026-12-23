@@ -456,6 +456,23 @@ class ServerAuthAndFallbackTests(unittest.TestCase):
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             try:
+                status, _, html = _http_request(base_url, "/?token=secret-test-token")
+                self.assertEqual(status, 200)
+                for name, size, rel in (
+                    ("favicon-16.png", 16, "icon"),
+                    ("favicon-32.png", 32, "icon"),
+                    ("apple-touch-icon.png", 180, "apple-touch-icon"),
+                ):
+                    with self.subTest(icon=name):
+                        self.assertIn(f'rel="{rel}"'.encode(), html)
+                        self.assertIn(f'href="{name}"'.encode(), html)
+                        status, headers, png = _http_request(base_url, f"/{name}")
+                        self.assertEqual(status, 200)
+                        self.assertEqual(headers["Content-Type"], "image/png")
+                        self.assertEqual(png[:8].hex(), "89504e470d0a1a0a")
+                        self.assertEqual(int.from_bytes(png[16:20], "big"), size)
+                        self.assertEqual(int.from_bytes(png[20:24], "big"), size)
+
                 # Missing token -> 401
                 status, _, _ = _http_request(base_url, "/api/status")
                 self.assertEqual(status, 401)

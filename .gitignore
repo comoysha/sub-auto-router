@@ -22,3 +22,6 @@ state/
 cache/
 *.log
 *.png
+!/src/sub_auto_router/server/static/favicon-16.png
+!/src/sub_auto_router/server/static/favicon-32.png
+!/src/sub_auto_router/server/static/apple-touch-icon.png
