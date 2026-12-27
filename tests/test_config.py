@@ -19,6 +19,7 @@ from sub_auto_router.models import (
     AlertsConfig,
     Candidate,
     ProfileConfig,
+    PromptDeliveryRule,
     ProviderConfig,
     RouterConfig,
 )
@@ -44,6 +45,13 @@ class ConfigTests(unittest.TestCase):
         self.assertIn("low", config.profiles)
         self.assertEqual(config.profiles["coding"].strategy, "fallback")
         self.assertEqual(config.profiles["burn-quota"].strategy, "burn-first")
+        agy_delivery = config.providers["antigravity"].prompt_delivery
+        self.assertIsInstance(agy_delivery, PromptDeliveryRule)
+        assert isinstance(agy_delivery, PromptDeliveryRule)
+        self.assertEqual(agy_delivery.strategy, "stream_json_chunked")
+        self.assertEqual(agy_delivery.max_input_bytes, 150_000)
+        self.assertEqual(agy_delivery.chunk_bytes, 150_000)
+        self.assertEqual(agy_delivery.models, ("*",))
 
         # Verify reasoning_effort and extra_args exist in example candidates
         burn_candidates = config.profiles["burn-quota"].candidates
@@ -230,6 +238,108 @@ class ConfigTests(unittest.TestCase):
         with redirect_stderr(stderr):
             code = cli_main(["--config", str(example), "profiles", "show", "does-not-exist"])
         self.assertEqual(code, 1)
+
+    def test_prompt_delivery_roundtrip_single_list_empty_and_omitted(self) -> None:
+        original = RouterConfig(
+            version=1,
+            providers={
+                "codex": ProviderConfig(name="codex", binary="codex"),
+                "antigravity": ProviderConfig(
+                    name="antigravity",
+                    binary="agy",
+                    prompt_delivery=PromptDeliveryRule(
+                        strategy="stream_json_chunked",
+                        enabled=True,
+                        encoding="utf-8",
+                        max_input_bytes=120_000,
+                        chunk_bytes=100_000,
+                        models=("gemini-*",),
+                    ),
+                ),
+                "claude": ProviderConfig(
+                    name="claude",
+                    binary="claude",
+                    prompt_delivery=(
+                        PromptDeliveryRule(strategy="passthrough", enabled=False, models=("claude-haiku-*",)),
+                        PromptDeliveryRule(
+                            strategy="stream_json_chunked",
+                            enabled=True,
+                            encoding="utf-8",
+                            max_input_bytes=80_000,
+                            models=("*",),
+                        ),
+                    ),
+                ),
+                "grok": ProviderConfig(name="grok", binary="grok", prompt_delivery=()),
+            },
+            profiles={
+                "coding": ProfileConfig(
+                    name="coding",
+                    strategy="fallback",
+                    candidates=[Candidate("codex", "gpt-test")],
+                )
+            },
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            target = Path(tmpdir) / "profiles.yaml"
+            save_config(original, target)
+            raw_yaml = target.read_text(encoding="utf-8")
+            self.assertIn("prompt_delivery:", raw_yaml)
+            reloaded = load_config(target)
+            self.assertEqual(validate_config(reloaded), [])
+            self.assertIsNone(reloaded.providers["codex"].prompt_delivery)
+            self.assertEqual(
+                reloaded.providers["antigravity"].prompt_delivery,
+                original.providers["antigravity"].prompt_delivery,
+            )
+            self.assertEqual(
+                reloaded.providers["claude"].prompt_delivery,
+                original.providers["claude"].prompt_delivery,
+            )
+            self.assertEqual(reloaded.providers["grok"].prompt_delivery, ())
+
+    def test_validate_prompt_delivery_errors_and_from_dict_guards(self) -> None:
+        bad = RouterConfig(
+            version=1,
+            providers={
+                "codex": ProviderConfig(
+                    name="codex",
+                    binary="codex",
+                    prompt_delivery=(
+                        PromptDeliveryRule(strategy="unknown_strat", enabled=True, max_input_bytes=2048),
+                        PromptDeliveryRule(strategy="stream_json_chunked", encoding="bad-codec-xyz", max_input_bytes=2048),
+                        PromptDeliveryRule(strategy="stream_json_chunked", max_input_bytes=512),
+                        PromptDeliveryRule(strategy="stream_json_chunked", max_input_bytes=4096, chunk_bytes=8192),
+                        PromptDeliveryRule(strategy="stream_json_chunked", max_input_bytes=True),  # type: ignore[arg-type]
+                        PromptDeliveryRule(strategy="stream_json_chunked", max_input_bytes=4096, models=()),
+                    ),
+                )
+            },
+            profiles={
+                "coding": ProfileConfig(
+                    name="coding",
+                    strategy="fallback",
+                    candidates=[Candidate("codex", "gpt-test")],
+                )
+            },
+        )
+        joined = "\n".join(validate_config(bad))
+        self.assertIn("unknown_strat", joined)
+        self.assertIn("bad-codec-xyz", joined)
+        self.assertIn("max_input_bytes must be an integer >= 1024", joined)
+        self.assertIn("chunk_bytes (8192) must be <= max_input_bytes (4096)", joined)
+        self.assertIn("got True", joined)
+        self.assertIn("models must be a non-empty tuple", joined)
+
+        with self.assertRaises(ValueError):
+            PromptDeliveryRule.from_dict({"models": "gemini-*"})
+        with self.assertRaises(ValueError):
+            PromptDeliveryRule.from_dict({"models": []})
+        with self.assertRaises(ValueError):
+            PromptDeliveryRule.from_dict({"enabled": "false"})
+        with self.assertRaises(ValueError):
+            ProviderConfig.from_dict({"prompt_delivery": "invalid"}, name="codex")
 
 
 if __name__ == "__main__":

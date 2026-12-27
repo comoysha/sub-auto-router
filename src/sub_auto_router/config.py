@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import codecs
 import os
 import tempfile
 from dataclasses import dataclass
@@ -8,7 +9,8 @@ from typing import Any, Mapping
 
 import yaml
 
-from sub_auto_router.models import RouterConfig
+from sub_auto_router.models import PromptDeliveryRule, RouterConfig
+from sub_auto_router.transports import TRANSPORTS
 
 ENV_CONFIG_PATH = "SUB_ROUTER_CONFIG"
 DEFAULT_CONFIG_PATH = Path("~/.config/sub-auto-router/profiles.yaml")
@@ -152,6 +154,65 @@ def _is_number(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
+def _is_positive_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def _validate_prompt_delivery_rule(
+    provider_key: str,
+    label: str,
+    rule: Any,
+    errors: list[str],
+) -> None:
+    loc = f"Provider '{provider_key}' {label}"
+    if not isinstance(rule, PromptDeliveryRule):
+        errors.append(f"{loc} must be a PromptDeliveryRule")
+        return
+
+    if not isinstance(rule.strategy, str) or rule.strategy not in TRANSPORTS:
+        errors.append(
+            f"{loc}.strategy {rule.strategy!r} is unknown; "
+            f"expected one of {sorted(TRANSPORTS)}"
+        )
+
+    if not isinstance(rule.enabled, bool):
+        errors.append(f"{loc}.enabled must be a boolean (got {rule.enabled!r})")
+
+    if not isinstance(rule.encoding, str) or not rule.encoding.strip():
+        errors.append(f"{loc}.encoding must be a non-empty string (got {rule.encoding!r})")
+    else:
+        try:
+            codecs.lookup(rule.encoding)
+        except LookupError:
+            errors.append(f"{loc}.encoding {rule.encoding!r} is not a recognized codec")
+
+    if not isinstance(rule.models, tuple) or not rule.models:
+        errors.append(f"{loc}.models must be a non-empty tuple of glob strings")
+    else:
+        for pat_idx, pat in enumerate(rule.models):
+            if not isinstance(pat, str) or not pat.strip():
+                errors.append(f"{loc}.models[{pat_idx}] must be a non-empty string")
+
+    if rule.enabled is True and rule.strategy != "passthrough":
+        max_valid = _is_positive_int(rule.max_input_bytes) and rule.max_input_bytes >= 1024  # type: ignore[operator]
+        if not max_valid:
+            errors.append(
+                f"{loc}.max_input_bytes must be an integer >= 1024 "
+                f"(got {rule.max_input_bytes!r})"
+            )
+        if rule.chunk_bytes is not None:
+            if not _is_positive_int(rule.chunk_bytes) or rule.chunk_bytes < 1024:
+                errors.append(
+                    f"{loc}.chunk_bytes must be an integer >= 1024 "
+                    f"(got {rule.chunk_bytes!r})"
+                )
+            elif max_valid and rule.chunk_bytes > rule.max_input_bytes:  # type: ignore[operator]
+                errors.append(
+                    f"{loc}.chunk_bytes ({rule.chunk_bytes}) must be <= "
+                    f"max_input_bytes ({rule.max_input_bytes})"
+                )
+
+
 def validate_config(config: RouterConfig) -> list[str]:
     """Validate a RouterConfig and return a list of error messages (empty means valid)."""
     errors: list[str] = []
@@ -202,6 +263,21 @@ def validate_config(config: RouterConfig) -> list[str]:
                 errors.append(
                     f"Provider '{key}' reserve_pct must be between 0 and 100 (got {provider.reserve_pct!r})"
                 )
+            if provider.prompt_delivery is not None:
+                if isinstance(provider.prompt_delivery, PromptDeliveryRule):
+                    _validate_prompt_delivery_rule(
+                        key, "prompt_delivery", provider.prompt_delivery, errors
+                    )
+                elif isinstance(provider.prompt_delivery, tuple):
+                    for rule_idx, rule in enumerate(provider.prompt_delivery):
+                        _validate_prompt_delivery_rule(
+                            key, f"prompt_delivery[{rule_idx}]", rule, errors
+                        )
+                else:
+                    errors.append(
+                        f"Provider '{key}' prompt_delivery must be a PromptDeliveryRule, "
+                        "tuple of rules, or None"
+                    )
 
     if not config.profiles:
         errors.append("At least one profile must be configured in 'profiles'")

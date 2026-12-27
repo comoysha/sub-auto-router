@@ -10,7 +10,14 @@ import unittest
 from pathlib import Path
 
 from sub_auto_router.config import save_config
-from sub_auto_router.models import Candidate, ProfileConfig, ProviderConfig, ProviderStatus, RouterConfig
+from sub_auto_router.models import (
+    Candidate,
+    ProfileConfig,
+    PromptDeliveryRule,
+    ProviderConfig,
+    ProviderStatus,
+    RouterConfig,
+)
 from sub_auto_router.state import StateStore
 
 FAKE_CLI = r'''
@@ -55,10 +62,36 @@ if provider == "kimi":
         print(json.dumps({"jsonrpc": "2.0", "id": data["id"], "result": result}), flush=True)
 elif provider == "antigravity":
     assert "--input-format" in args
-    request = json.loads(sys.stdin.readline())
-    assert request["event"] == "user"
-    response = answer(request["message"]["content"][0]["text"])
-    print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": response}}))
+    lines = [line for line in sys.stdin if line.strip()]
+    model = args[args.index("--model") + 1] if "--model" in args else ""
+    if model == "single-turn-only":
+        assert len(lines) == 1, f"expected 1 turn, got {len(lines)}"
+        request = json.loads(lines[0])
+        assert request["event"] == "user"
+        response = answer(request["message"]["content"][0]["text"])
+        print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": response}}))
+    elif len(lines) == 1:
+        request = json.loads(lines[0])
+        assert request["event"] == "user"
+        response = answer(request["message"]["content"][0]["text"])
+        print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": response}}))
+    else:
+        parts = []
+        for idx, raw in enumerate(lines, start=1):
+            request = json.loads(raw)
+            assert request["event"] == "user"
+            text = request["message"]["content"][0]["text"]
+            assert len(text.encode("utf-8")) <= 150_000, len(text.encode("utf-8"))
+            header, body = text.split("\n\n", 1)
+            if idx < len(lines):
+                assert header.startswith(f"[PART {idx}/{len(lines)}] "), header
+                parts.append(body)
+                print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "OK"}}))
+            else:
+                assert header.startswith(f"[PART {idx}/{len(lines)} - FINAL] "), header
+                parts.append(body)
+                response = answer("".join(parts))
+                print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": response}}))
 else:
     if provider == "codex":
         assert args[0] == "exec" and args[-1] == "-"
@@ -169,3 +202,17 @@ class HeadlessCLITests(unittest.TestCase):
         self.assertEqual((result.returncode, result.stdout), (124, ""))
         self.assertIn("timed out", result.stderr)
         self.assertFalse(self.store.get_active_cooldowns())
+
+    def test_antigravity_explicit_disable_falls_back_to_single_turn(self):
+        self.config.providers["antigravity"].prompt_delivery = PromptDeliveryRule(
+            strategy="passthrough",
+            enabled=False,
+        )
+        self.config.profiles["antigravity"].candidates = [
+            Candidate("antigravity", "single-turn-only"),
+        ]
+        prompt = "超长单轮文本 α\n" * 20_000
+        self.assertGreater(len(prompt.encode("utf-8")), 150_000)
+        result = self.execute("antigravity", prompt)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), hashlib.sha256(prompt.encode()).hexdigest())
