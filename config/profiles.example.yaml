@@ -30,6 +30,16 @@ providers:
     enabled: true
     binary: agy
     reserve_pct: 5.0
+    # Optional declarative prompt delivery policy (overrides provider default when set).
+    # Omit to use the provider default (stream_json_chunked at 150000 UTF-8 bytes for "*").
+    prompt_delivery:
+      strategy: stream_json_chunked
+      enabled: true
+      encoding: utf-8
+      max_input_bytes: 150000
+      chunk_bytes: 150000
+      models:
+        - "*"
 
 profiles:
   coding:

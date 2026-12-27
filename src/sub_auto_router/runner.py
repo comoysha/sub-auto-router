@@ -317,7 +317,11 @@ def run_profile(
             )
 
         if prompt is not None and executor is None:
-            exec_res = _normalize_execution_result(execute_prompt(command, selected, prompt, timeout=timeout))
+            exec_res = _normalize_execution_result(
+                execute_prompt(
+                    command, selected, prompt, timeout=timeout, config=config, provider=provider
+                )
+            )
         else:
             exec_res = _normalize_execution_result(run_cmd(command))
         if prompt is not None and exec_res.returncode == 0 and not exec_res.stdout.strip():

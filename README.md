@@ -174,6 +174,30 @@ M2 worker 以自身运行账户启动进程，并保证能找到装有依赖的�
 
 Codex 与 Claude 使用官方单次执行入口。Grok 通过 `--prompt-file /dev/stdin`，Antigravity 通过 [stream-json](https://antigravity.google/docs/cli/headless/)，Kimi 通过 [ACP](https://moonshotai.github.io/kimi-code/en/reference/kimi-acp) 接收输入。Kimi ACP 的候选可配模型及供应商支持的推理档位，额外 CLI 参数只适用于支持它们的执行入口。路由器负责进程与选路，供应商 CLI 自行管理登录和会话。
 
+### Prompt Delivery Transport Plugins
+
+某些订阅 CLI 在单条消息上存在字节数硬上限，超出时会静默截断提示词尾部。路由器通过 `src/sub_auto_router/transports/` 提供可插拔的交付策略层，按字符编码、字节上限与模型族 glob 模式声明控制（内置 `passthrough` 与 `stream_json_chunked`）：
+
+```yaml
+providers:
+  antigravity:
+    enabled: true
+    binary: agy
+    reserve_pct: 5.0
+    prompt_delivery:
+      strategy: stream_json_chunked
+      enabled: true
+      encoding: utf-8
+      max_input_bytes: 150000
+      chunk_bytes: 150000
+      models:
+        - "*"
+```
+
+- **默认开箱策略**：未显式配置 `prompt_delivery` 时，`antigravity` 默认对全部模型（`"*"`）启用 `stream_json_chunked`（UTF-8 `150,000` 字节上限）；其他供应商保持 `passthrough` 不变。
+- **按模型族配置与覆盖**：`prompt_delivery` 支持单条对象或按顺序匹配的规则列表（支持 `fnmatch` glob，如 `"gemini-*"`）。显式配置 `enabled: false` 会覆盖供应商默认策略并退回单轮 `passthrough`。
+- **扩展自定义插件**：实现 `PromptTransport` 后调用 `sub_auto_router.transports.register_transport()` 即可注册新交付策略，并被 `validate_config()` 自动识别。
+
 ### 外部执行的 HTTP API
 
 - `GET /api/pick?profile=reading-prep` 或 `POST /api/pick`，JSON 正文例如 `{"profile":"reading-prep","refresh":false}`。响应保留 `selected` 和 `skipped`，并在 `execution.orca` 提供受支持的 `agent`、`model` 与可选 `effort`。未选中时 `selected` 与 `execution` 均为 `null`，HTTP 仍返回 200。未知链返回 404。

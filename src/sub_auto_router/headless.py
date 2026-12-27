@@ -9,6 +9,7 @@ from typing import Mapping
 
 from sub_auto_router.models import Candidate, RouterConfig
 from sub_auto_router.providers.base import BaseProvider
+from sub_auto_router.transports import get_transport, resolve_prompt_delivery
 
 # Preserve normal local CLI login and configuration paths. Strip inherited
 # credentials and backend overrides that could select metered API access.
@@ -61,49 +62,29 @@ def build_headless_command(adapter: BaseProvider, candidate: Candidate, config: 
 
 
 def execute_prompt(
-    command: list[str], candidate: Candidate, prompt: str, *, timeout: float = 300,
+    command: list[str],
+    candidate: Candidate,
+    prompt: str,
+    *,
+    timeout: float = 300,
+    config: RouterConfig | None = None,
+    provider: BaseProvider | None = None,
 ) -> tuple[int, str, str]:
     env = subscription_env()
     try:
         if candidate.provider == "kimi":
             return _execute_kimi(command, candidate, prompt, env, timeout)
-        if candidate.provider == "antigravity":
-            return _execute_antigravity(command, prompt, env, timeout)
-        result = _run(command, prompt, env, timeout)
-        return result.returncode, result.stdout, result.stderr
+        resolved_provider = provider
+        if resolved_provider is None:
+            from sub_auto_router.providers import get_provider
+            resolved_provider = get_provider(candidate.provider)
+        policy = resolve_prompt_delivery(resolved_provider, candidate, config)
+        transport = get_transport(policy.strategy)
+        return transport.execute(command, candidate, prompt, env, timeout, policy)
     except subprocess.TimeoutExpired:
         return 124, "", f"Provider execution timed out after {timeout:g} seconds"
     except OSError as exc:
         return (127 if isinstance(exc, FileNotFoundError) else 126), "", str(exc)
-
-
-def _run(
-    command: list[str], prompt: str, env: dict[str, str], timeout: float,
-) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        command, input=prompt, capture_output=True, text=True,
-        encoding="utf-8", errors="replace", env=env, check=False, timeout=timeout,
-    )
-
-
-def _execute_antigravity(
-    command: list[str], prompt: str, env: dict[str, str], timeout: float,
-) -> tuple[int, str, str]:
-    message = {"event": "user", "message": {"content": [{"type": "text", "text": prompt}]}}
-    result = _run(command, json.dumps(message, ensure_ascii=False) + "\n", env, timeout)
-    final = None
-    for line in result.stdout.splitlines():
-        try:
-            event = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(event, dict) and event.get("event") == "result":
-            final = event.get("result")
-    if isinstance(final, dict):
-        if result.returncode == 0 and final.get("status") == "SUCCESS":
-            return 0, str(final.get("response") or ""), result.stderr
-        return result.returncode or 1, "", result.stderr + "\n" + str(final.get("error") or "")
-    return result.returncode or 1, "", result.stderr or "Antigravity did not return a final result"
 
 
 class _ACPError(Exception):

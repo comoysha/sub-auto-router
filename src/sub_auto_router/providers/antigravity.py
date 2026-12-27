@@ -9,6 +9,7 @@ from typing import Any, Callable, Mapping, Sequence
 from sub_auto_router.models import (
     Candidate,
     ModelOption,
+    PromptDeliveryRule,
     ProviderConfig,
     ProviderModelCatalog,
     ProviderStatus,
@@ -350,6 +351,16 @@ class AntigravityProvider(BaseProvider):
             models=models,
             source="agy-models",
             checked_at=checked_at,
+        )
+
+    def default_prompt_delivery(self) -> PromptDeliveryRule | None:
+        return PromptDeliveryRule(
+            strategy="stream_json_chunked",
+            enabled=True,
+            encoding="utf-8",
+            max_input_bytes=150_000,
+            chunk_bytes=150_000,
+            models=("*",),
         )
 
     def build_command(

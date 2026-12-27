@@ -11,6 +11,7 @@ from typing import Any, Mapping, Sequence
 from sub_auto_router.models import (
     Candidate,
     ModelOption,
+    PromptDeliveryRule,
     ProviderConfig,
     ProviderModelCatalog,
     ProviderStatus,
@@ -200,6 +201,10 @@ class BaseProvider(ABC):
         config: ProviderConfig | RouterConfig | None = None,
     ) -> list[str]:
         """Build the CLI argv list to execute for the given candidate and user args."""
+
+    def default_prompt_delivery(self) -> PromptDeliveryRule | None:
+        """Return the default prompt delivery policy for this provider, if any."""
+        return None
 
     def is_rate_limit_error(self, returncode: int, stdout: str, stderr: str) -> bool:
         """Return True when the CLI failed due to a rate limit or exhausted quota."""

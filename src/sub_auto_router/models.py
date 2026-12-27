@@ -275,11 +275,69 @@ class ProfileConfig:
 
 
 @dataclass
+class PromptDeliveryRule:
+    strategy: str = "passthrough"
+    enabled: bool = True
+    encoding: str = "utf-8"
+    max_input_bytes: int | None = None
+    chunk_bytes: int | None = None
+    models: tuple[str, ...] = ("*",)
+
+    def to_dict(self) -> dict[str, Any]:
+        data: dict[str, Any] = {
+            "strategy": self.strategy,
+            "enabled": bool(self.enabled),
+            "encoding": self.encoding,
+            "models": list(self.models),
+        }
+        if self.max_input_bytes is not None:
+            data["max_input_bytes"] = self.max_input_bytes
+        if self.chunk_bytes is not None:
+            data["chunk_bytes"] = self.chunk_bytes
+        return data
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> PromptDeliveryRule:
+        if not isinstance(data, Mapping):
+            raise ValueError("prompt_delivery rule must be a mapping")
+        raw_strategy = data.get("strategy", "passthrough")
+        if not isinstance(raw_strategy, str):
+            raise ValueError("prompt_delivery.strategy must be a string")
+        raw_enabled = data.get("enabled", True)
+        if not isinstance(raw_enabled, bool):
+            raise ValueError("prompt_delivery.enabled must be a boolean")
+        raw_encoding = data.get("encoding", "utf-8")
+        if not isinstance(raw_encoding, str):
+            raise ValueError("prompt_delivery.encoding must be a string")
+        raw_models = data.get("models")
+        if raw_models is None:
+            models: tuple[str, ...] = ("*",)
+        elif isinstance(raw_models, (list, tuple)):
+            if not raw_models:
+                raise ValueError("prompt_delivery.models must be a non-empty list of strings")
+            for item in raw_models:
+                if not isinstance(item, str) or not item.strip():
+                    raise ValueError("prompt_delivery.models entries must be non-empty strings")
+            models = tuple(item for item in raw_models)
+        else:
+            raise ValueError("prompt_delivery.models must be a non-empty list of strings")
+        return cls(
+            strategy=raw_strategy,
+            enabled=raw_enabled,
+            encoding=raw_encoding,
+            max_input_bytes=data.get("max_input_bytes"),
+            chunk_bytes=data.get("chunk_bytes"),
+            models=models,
+        )
+
+
+@dataclass
 class ProviderConfig:
     name: str
     enabled: bool = True
     binary: str = ""
     reserve_pct: float = 5.0
+    prompt_delivery: PromptDeliveryRule | tuple[PromptDeliveryRule, ...] | None = None
 
     def to_dict(self, *, include_name: bool = True) -> dict[str, Any]:
         data: dict[str, Any] = {}
@@ -288,6 +346,11 @@ class ProviderConfig:
         data["enabled"] = bool(self.enabled)
         data["binary"] = self.binary
         data["reserve_pct"] = float(self.reserve_pct)
+        if self.prompt_delivery is not None:
+            if isinstance(self.prompt_delivery, PromptDeliveryRule):
+                data["prompt_delivery"] = self.prompt_delivery.to_dict()
+            else:
+                data["prompt_delivery"] = [rule.to_dict() for rule in self.prompt_delivery]
         return data
 
     @classmethod
@@ -300,11 +363,36 @@ class ProviderConfig:
     ) -> ProviderConfig:
         provider_name = name if name is not None else str(data.get("name", ""))
         reserve_raw = data.get("reserve_pct", default_reserve_pct)
+        raw_delivery = data.get("prompt_delivery")
+        prompt_delivery: PromptDeliveryRule | tuple[PromptDeliveryRule, ...] | None
+        if raw_delivery is None:
+            prompt_delivery = None
+        elif isinstance(raw_delivery, PromptDeliveryRule):
+            prompt_delivery = raw_delivery
+        elif isinstance(raw_delivery, Mapping):
+            prompt_delivery = PromptDeliveryRule.from_dict(raw_delivery)
+        elif isinstance(raw_delivery, (list, tuple)):
+            rules: list[PromptDeliveryRule] = []
+            for item in raw_delivery:
+                if isinstance(item, PromptDeliveryRule):
+                    rules.append(item)
+                elif isinstance(item, Mapping):
+                    rules.append(PromptDeliveryRule.from_dict(item))
+                else:
+                    raise ValueError(
+                        f"Provider '{provider_name}' prompt_delivery entries must be mappings"
+                    )
+            prompt_delivery = tuple(rules)
+        else:
+            raise ValueError(
+                f"Provider '{provider_name}' prompt_delivery must be a mapping, list, or null"
+            )
         return cls(
             name=provider_name,
             enabled=bool(data.get("enabled", True)),
             binary=str(data.get("binary", "") or ""),
             reserve_pct=float(reserve_raw),
+            prompt_delivery=prompt_delivery,
         )
 
 
